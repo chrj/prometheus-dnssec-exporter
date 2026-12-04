@@ -37,7 +37,7 @@ func newChainMetrics() chainMetrics {
 		querySuccess: prometheus.NewDesc(
 			"dnssec_chain_query_success",
 			"Did the server answer the queries for the chain check",
-			[]string{"server", "zone"},
+			[]string{"role", "server", "zone"},
 			nil,
 		),
 		dsRecords: prometheus.NewDesc(
@@ -99,10 +99,26 @@ func (e *Exporter) validateChains() error {
 			return fmt.Errorf("chain %s: servers is required, list the authoritative servers of the zone", chain.Zone)
 		}
 
-		for _, server := range append(append([]string{}, chain.ParentServers...), chain.Servers...) {
-			if _, _, err := net.SplitHostPort(server); err != nil {
-				return fmt.Errorf("chain %s: server %q needs a port, for example %q",
-					chain.Zone, server, net.JoinHostPort(server, defaultDNSPort))
+		for _, servers := range []struct {
+			key  string
+			list []string
+		}{{"parent_servers", chain.ParentServers}, {"servers", chain.Servers}} {
+			// A server may appear in both lists, the role label tells the
+			// series apart. Twice in the same list would collide.
+			listed := make(map[string]bool, len(servers.list))
+
+			for _, server := range servers.list {
+				if _, _, err := net.SplitHostPort(server); err != nil {
+					return fmt.Errorf("chain %s: server %q needs a port, for example %q",
+						chain.Zone, server, net.JoinHostPort(server, defaultDNSPort))
+				}
+
+				if listed[server] {
+					return fmt.Errorf("chain %s: server %q is listed more than once in %s, remove the duplicate",
+						chain.Zone, server, servers.key)
+				}
+
+				listed[server] = true
 			}
 		}
 
@@ -134,6 +150,13 @@ func (e *Exporter) queryAuthoritative(ctx context.Context, server, name string, 
 		return nil, nil, fmt.Errorf("%s %s: %s", name, dns.TypeToString[qtype], dns.RcodeToString[response.Rcode])
 	}
 
+	// A referral or an answer from a resolver also comes back as NOERROR,
+	// usually with an empty answer section. Counting that as "no records"
+	// would report a missing DS or DNSKEY that was never asked of the zone.
+	if !response.Authoritative {
+		return nil, nil, fmt.Errorf("%s %s: %s is not authoritative for the name", name, dns.TypeToString[qtype], server)
+	}
+
 	var (
 		records []dns.RR
 		sigs    []*dns.RRSIG
@@ -156,78 +179,137 @@ func (e *Exporter) queryAuthoritative(ctx context.Context, server, name string, 
 	return records, sigs, nil
 }
 
-// collectChain checks one [[chains]] entry.
+// Values of the role label on dnssec_chain_query_success. A server can be
+// authoritative for both the parent and the zone.
+const (
+	roleParent = "parent"
+	roleZone   = "zone"
+)
+
+// parentAnswer is the DS set from the parent. ready is closed once it is known.
+type parentAnswer struct {
+	ready chan struct{}
+	ds    []*dns.DS
+	known bool
+}
+
+func (p *parentAnswer) wait() ([]*dns.DS, bool) {
+	<-p.ready
+	return p.ds, p.known
+}
+
+// collectChain checks one [[chains]] entry. All servers are asked at the same
+// time, so one that does not answer cannot use up the scrape deadline for the
+// others. The zone's servers only wait for the DS set once their own answers
+// are in.
 func (e *Exporter) collectChain(ctx context.Context, ch chan<- prometheus.Metric, chain Chain) {
 	zone := dns.Fqdn(chain.Zone)
 
-	ds, dsKnown := e.parentDS(ctx, ch, chain, zone)
-	if dsKnown {
-		ch <- prometheus.MustNewConstMetric(
-			e.chain.dsRecords, prometheus.GaugeValue, float64(len(ds)),
-			chain.Zone,
-		)
-	}
+	parent := &parentAnswer{ready: make(chan struct{})}
+
+	go func() {
+		defer close(parent.ready)
+
+		parent.ds, parent.known = e.parentDS(ctx, ch, chain, zone)
+		if parent.known {
+			ch <- prometheus.MustNewConstMetric(
+				e.chain.dsRecords, prometheus.GaugeValue, float64(len(parent.ds)),
+				chain.Zone,
+			)
+		}
+	}()
 
 	var wg sync.WaitGroup
 
 	for _, server := range chain.Servers {
 		wg.Go(func() {
-			e.collectChainServer(ctx, ch, chain, zone, server, ds, dsKnown)
+			e.collectChainServer(ctx, ch, chain, zone, server, parent)
 		})
 	}
 
 	wg.Wait()
+	<-parent.ready
 }
 
-// parentDS asks every parent server for the DS records and returns the answer
-// of the first one that replied. Each parent server reports its own success, so
-// a single unreachable server does not hide behind the others.
+// parentDS asks every parent server for the DS records at once and returns the
+// answer of the first server in the configured order that replied, so the
+// result does not depend on which server is fastest. Each parent server reports
+// its own success, so a single unreachable server does not hide behind the
+// others.
 func (e *Exporter) parentDS(ctx context.Context, ch chan<- prometheus.Metric, chain Chain, zone string) ([]*dns.DS, bool) {
-	var (
-		ds    []*dns.DS
-		known bool
-	)
+	type result struct {
+		records []dns.RR
+		err     error
+	}
 
-	for _, server := range chain.ParentServers {
-		records, _, err := e.queryAuthoritative(ctx, server, zone, dns.TypeDS)
+	results := make([]result, len(chain.ParentServers))
 
-		var success float64
-		if err == nil {
-			success = 1
-		} else {
-			e.logger.Error("querying DS at the parent failed",
-				"zone", chain.Zone,
-				"server", server,
-				"error", err,
+	var wg sync.WaitGroup
+
+	for i, server := range chain.ParentServers {
+		wg.Go(func() {
+			records, _, err := e.queryAuthoritative(ctx, server, zone, dns.TypeDS)
+
+			var success float64
+			if err == nil {
+				success = 1
+			} else {
+				e.logger.Error("querying DS at the parent failed",
+					"zone", chain.Zone,
+					"server", server,
+					"error", err,
+				)
+			}
+
+			ch <- prometheus.MustNewConstMetric(
+				e.chain.querySuccess, prometheus.GaugeValue, success,
+				roleParent, server, chain.Zone,
 			)
-		}
 
-		ch <- prometheus.MustNewConstMetric(
-			e.chain.querySuccess, prometheus.GaugeValue, success,
-			server, chain.Zone,
-		)
+			results[i] = result{records: records, err: err}
+		})
+	}
 
-		if err != nil || known {
+	wg.Wait()
+
+	for _, r := range results {
+		if r.err != nil {
 			continue
 		}
 
-		for _, rr := range records {
+		var ds []*dns.DS
+
+		for _, rr := range r.records {
 			if d, ok := rr.(*dns.DS); ok {
 				ds = append(ds, d)
 			}
 		}
 
-		known = true
+		return ds, true
 	}
 
-	return ds, known
+	return nil, false
 }
 
 // collectChainServer checks the keys and signatures that one authoritative
 // server of the zone publishes.
-func (e *Exporter) collectChainServer(ctx context.Context, ch chan<- prometheus.Metric, chain Chain, zone, server string, ds []*dns.DS, dsKnown bool) {
-	keyRecords, keySigs, keyErr := e.queryAuthoritative(ctx, server, zone, dns.TypeDNSKEY)
-	soaRecords, soaSigs, soaErr := e.queryAuthoritative(ctx, server, zone, dns.TypeSOA)
+func (e *Exporter) collectChainServer(ctx context.Context, ch chan<- prometheus.Metric, chain Chain, zone, server string, parent *parentAnswer) {
+	var (
+		keyRecords, soaRecords []dns.RR
+		keySigs, soaSigs       []*dns.RRSIG
+		keyErr, soaErr         error
+		wg                     sync.WaitGroup
+	)
+
+	wg.Go(func() {
+		keyRecords, keySigs, keyErr = e.queryAuthoritative(ctx, server, zone, dns.TypeDNSKEY)
+	})
+
+	wg.Go(func() {
+		soaRecords, soaSigs, soaErr = e.queryAuthoritative(ctx, server, zone, dns.TypeSOA)
+	})
+
+	wg.Wait()
 
 	err := errors.Join(keyErr, soaErr)
 
@@ -244,7 +326,7 @@ func (e *Exporter) collectChainServer(ctx context.Context, ch chan<- prometheus.
 
 	ch <- prometheus.MustNewConstMetric(
 		e.chain.querySuccess, prometheus.GaugeValue, success,
-		server, chain.Zone,
+		roleZone, server, chain.Zone,
 	)
 
 	// Without both answers nothing can be judged. Leave the other metrics
@@ -265,6 +347,7 @@ func (e *Exporter) collectChainServer(ctx context.Context, ch chan<- prometheus.
 		server, chain.Zone,
 	)
 
+	ds, dsKnown := parent.wait()
 	now := time.Now()
 
 	// Without a DS answer from any parent server there is nothing to compare

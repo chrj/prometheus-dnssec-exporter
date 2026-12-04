@@ -88,8 +88,10 @@ The exporter reports this metric only for a `[[zones]]` entry.
 A `[[chains]]` entry reports these gauges. Every query goes straight to an
 authoritative server, without recursion, so no resolver cache is involved.
 
-* `dnssec_chain_query_success{server,zone}`: did the server answer. Reported for
-  every parent server and every server of the zone.
+* `dnssec_chain_query_success{role,server,zone}`: did the server give an
+  authoritative answer. Reported for every parent server (`role="parent"`) and
+  every server of the zone (`role="zone"`). A server that is authoritative for
+  both appears once per role. An answer without the AA bit counts as a failure.
 * `dnssec_chain_ds_records{zone}`: the number of DS records at the parent, from
   the first parent server that answered. 0 means the zone is not anchored.
 * `dnssec_chain_dnskey_records{server,zone}`: the number of DNSKEY records the
@@ -106,7 +108,8 @@ authoritative server, without recursion, so no resolver cache is involved.
 When a server does not answer, only `dnssec_chain_query_success` is reported for
 it. When no parent server answers, `dnssec_chain_ds_records` and
 `dnssec_chain_ds_match` are absent, so an outage at the parent does not look like
-a broken chain.
+a broken chain. All servers are asked at the same time, so one that does not
+answer cannot use up the `-timeout` for the others.
 
 ### Gauge: `dnssec_zone_record_resolves`
 

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,18 +101,26 @@ func signedZone(t *testing.T) (chainZoneData, chainKey, chainKey) {
 	}, ksk, zsk
 }
 
-// runChainServer answers queries for example.com from data. With refuse set it
-// answers everything with REFUSED.
-func runChainServer(t *testing.T, data chainZoneData, refuse bool) (string, func()) {
+// chainServerMode says how a test server answers.
+type chainServerMode int
+
+const (
+	serveAuthoritative    chainServerMode = iota
+	serveRefused                          // REFUSED to everything
+	serveNotAuthoritative                 // the data, but without the AA bit
+)
+
+// runChainServer answers queries for example.com from data, the way mode says.
+func runChainServer(t *testing.T, data chainZoneData, mode chainServerMode) (string, func()) {
 
 	h := dns.NewServeMux()
 	h.HandleFunc(chainZone, func(rw dns.ResponseWriter, msg *dns.Msg) {
 
 		reply := &dns.Msg{}
 		reply.SetReply(msg)
-		reply.Authoritative = true
+		reply.Authoritative = mode != serveNotAuthoritative
 
-		if refuse {
+		if mode == serveRefused {
 			reply.SetRcode(msg, dns.RcodeRefused)
 		} else {
 			switch msg.Question[0].Qtype {
@@ -159,10 +168,10 @@ func runChainServer(t *testing.T, data chainZoneData, refuse bool) (string, func
 // exporter for the chain, plus the two server addresses.
 func chainExporter(t *testing.T, data chainZoneData) (*Exporter, string, string) {
 
-	parent, stopParent := runChainServer(t, data, false)
+	parent, stopParent := runChainServer(t, data, serveAuthoritative)
 	t.Cleanup(stopParent)
 
-	server, stopServer := runChainServer(t, data, false)
+	server, stopServer := runChainServer(t, data, serveAuthoritative)
 	t.Cleanup(stopServer)
 
 	e := NewDNSSECExporter(2*time.Second, []string{"127.0.0.1:53"}, nullLogger())
@@ -199,8 +208,8 @@ dnssec_chain_ds_records{zone="example.com"} 1
 dnssec_chain_earliest_rrsig_expiry{server="` + server + `",zone="example.com"} 2.1e+09
 # HELP dnssec_chain_query_success Did the server answer the queries for the chain check
 # TYPE dnssec_chain_query_success gauge
-dnssec_chain_query_success{server="` + parent + `",zone="example.com"} 1
-dnssec_chain_query_success{server="` + server + `",zone="example.com"} 1
+dnssec_chain_query_success{role="parent",server="` + parent + `",zone="example.com"} 1
+dnssec_chain_query_success{role="zone",server="` + server + `",zone="example.com"} 1
 # HELP dnssec_chain_soa_signature_valid Does the SOA on the server carry a valid RRSIG from one of the server's DNSKEYs
 # TYPE dnssec_chain_soa_signature_valid gauge
 dnssec_chain_soa_signature_valid{server="` + server + `",zone="example.com"} 1
@@ -320,10 +329,10 @@ func TestChainServerRefuses(t *testing.T) {
 
 	data, _, _ := signedZone(t)
 
-	parent, stopParent := runChainServer(t, data, false)
+	parent, stopParent := runChainServer(t, data, serveAuthoritative)
 	defer stopParent()
 
-	server, stopServer := runChainServer(t, data, true)
+	server, stopServer := runChainServer(t, data, serveRefused)
 	defer stopServer()
 
 	e := NewDNSSECExporter(2*time.Second, []string{"127.0.0.1:53"}, nullLogger())
@@ -339,8 +348,8 @@ func TestChainServerRefuses(t *testing.T) {
 dnssec_chain_ds_records{zone="example.com"} 1
 # HELP dnssec_chain_query_success Did the server answer the queries for the chain check
 # TYPE dnssec_chain_query_success gauge
-dnssec_chain_query_success{server="` + parent + `",zone="example.com"} 1
-dnssec_chain_query_success{server="` + server + `",zone="example.com"} 0
+dnssec_chain_query_success{role="parent",server="` + parent + `",zone="example.com"} 1
+dnssec_chain_query_success{role="zone",server="` + server + `",zone="example.com"} 0
 `
 
 	if err := testutil.CollectAndCompare(e, strings.NewReader(expected)); err != nil {
@@ -355,10 +364,10 @@ func TestChainParentUnreachable(t *testing.T) {
 
 	data, _, _ := signedZone(t)
 
-	parent, stopParent := runChainServer(t, data, true)
+	parent, stopParent := runChainServer(t, data, serveRefused)
 	defer stopParent()
 
-	server, stopServer := runChainServer(t, data, false)
+	server, stopServer := runChainServer(t, data, serveAuthoritative)
 	defer stopServer()
 
 	e := NewDNSSECExporter(2*time.Second, []string{"127.0.0.1:53"}, nullLogger())
@@ -378,6 +387,193 @@ func TestChainParentUnreachable(t *testing.T) {
 
 	if got := chainValue(t, e, "dnssec_chain_soa_signature_valid"); got != 1 {
 		t.Fatalf("soa_signature_valid = %v, want 1", got)
+	}
+
+}
+
+// A server that is authoritative for both the parent and the zone reports one
+// query_success series per role. Without the role label both would carry the
+// same labels and the whole scrape would fail.
+func TestChainServerIsParentAndZone(t *testing.T) {
+
+	data, _, _ := signedZone(t)
+
+	server, stopServer := runChainServer(t, data, serveAuthoritative)
+	defer stopServer()
+
+	e := NewDNSSECExporter(2*time.Second, []string{"127.0.0.1:53"}, nullLogger())
+	e.Chains = []Chain{{Zone: "example.com", ParentServers: []string{server}, Servers: []string{server}}}
+
+	if err := e.Validate(); err != nil {
+		t.Fatalf("expected a valid configuration, got: %v", err)
+	}
+
+	expected := `
+# HELP dnssec_chain_query_success Did the server answer the queries for the chain check
+# TYPE dnssec_chain_query_success gauge
+dnssec_chain_query_success{role="parent",server="` + server + `",zone="example.com"} 1
+dnssec_chain_query_success{role="zone",server="` + server + `",zone="example.com"} 1
+`
+
+	if err := testutil.CollectAndCompare(e, strings.NewReader(expected), "dnssec_chain_query_success"); err != nil {
+		t.Fatalf("unexpected metrics: %v", err)
+	}
+
+	if got := chainValue(t, e, "dnssec_chain_ds_match"); got != 1 {
+		t.Fatalf("ds_match = %v, want 1", got)
+	}
+
+}
+
+// A parent server that answers without the AA bit, for example a resolver or a
+// server that only refers onwards, must count as a failed query. Read as "no DS"
+// it would report an unanchored zone that was never checked.
+func TestChainParentNotAuthoritative(t *testing.T) {
+
+	data, _, _ := signedZone(t)
+
+	parent, stopParent := runChainServer(t, data, serveNotAuthoritative)
+	defer stopParent()
+
+	server, stopServer := runChainServer(t, data, serveAuthoritative)
+	defer stopServer()
+
+	e := NewDNSSECExporter(2*time.Second, []string{"127.0.0.1:53"}, nullLogger())
+	e.Chains = []Chain{{Zone: "example.com", ParentServers: []string{parent}, Servers: []string{server}}}
+
+	if err := e.Validate(); err != nil {
+		t.Fatalf("expected a valid configuration, got: %v", err)
+	}
+
+	expected := `
+# HELP dnssec_chain_query_success Did the server answer the queries for the chain check
+# TYPE dnssec_chain_query_success gauge
+dnssec_chain_query_success{role="parent",server="` + parent + `",zone="example.com"} 0
+dnssec_chain_query_success{role="zone",server="` + server + `",zone="example.com"} 1
+`
+
+	if err := testutil.CollectAndCompare(e, strings.NewReader(expected), "dnssec_chain_query_success"); err != nil {
+		t.Fatalf("unexpected metrics: %v", err)
+	}
+
+	for _, name := range []string{"dnssec_chain_ds_records", "dnssec_chain_ds_match"} {
+		if count := testutil.CollectAndCount(e, name); count != 0 {
+			t.Fatalf("expected no %s series without an authoritative DS answer, got %d", name, count)
+		}
+	}
+
+}
+
+// The same for a server of the zone: without the AA bit its answer says
+// nothing about the keys the zone publishes.
+func TestChainServerNotAuthoritative(t *testing.T) {
+
+	data, _, _ := signedZone(t)
+
+	parent, stopParent := runChainServer(t, data, serveAuthoritative)
+	defer stopParent()
+
+	server, stopServer := runChainServer(t, data, serveNotAuthoritative)
+	defer stopServer()
+
+	e := NewDNSSECExporter(2*time.Second, []string{"127.0.0.1:53"}, nullLogger())
+	e.Chains = []Chain{{Zone: "example.com", ParentServers: []string{parent}, Servers: []string{server}}}
+
+	if err := e.Validate(); err != nil {
+		t.Fatalf("expected a valid configuration, got: %v", err)
+	}
+
+	for _, name := range []string{"dnssec_chain_dnskey_records", "dnssec_chain_ds_match", "dnssec_chain_soa_signature_valid"} {
+		if count := testutil.CollectAndCount(e, name); count != 0 {
+			t.Fatalf("expected no %s series without an authoritative answer, got %d", name, count)
+		}
+	}
+
+}
+
+// runSilentServer accepts TCP connections and never answers, like a server
+// whose replies get lost.
+func runSilentServer(t *testing.T) string {
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+	)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = ln.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+
+	return ln.Addr().String()
+
+}
+
+// A parent server that does not answer must not use up the deadline for the
+// others. It is listed first, so asking the parents one after the other would
+// leave no time for the second parent or for the zone's server.
+func TestChainSilentParentDoesNotBlockOthers(t *testing.T) {
+
+	data, _, _ := signedZone(t)
+
+	silent := runSilentServer(t)
+
+	parent, stopParent := runChainServer(t, data, serveAuthoritative)
+	defer stopParent()
+
+	server, stopServer := runChainServer(t, data, serveAuthoritative)
+	defer stopServer()
+
+	e := NewDNSSECExporter(time.Second, []string{"127.0.0.1:53"}, nullLogger())
+	e.Chains = []Chain{{Zone: "example.com", ParentServers: []string{silent, parent}, Servers: []string{server}}}
+
+	if err := e.Validate(); err != nil {
+		t.Fatalf("expected a valid configuration, got: %v", err)
+	}
+
+	expected := `
+# HELP dnssec_chain_ds_match Does a DS record at the parent match a DNSKEY on the server that validly signs the DNSKEY RRset
+# TYPE dnssec_chain_ds_match gauge
+dnssec_chain_ds_match{server="` + server + `",zone="example.com"} 1
+# HELP dnssec_chain_ds_records Number of DS records for the zone at the parent
+# TYPE dnssec_chain_ds_records gauge
+dnssec_chain_ds_records{zone="example.com"} 1
+# HELP dnssec_chain_query_success Did the server answer the queries for the chain check
+# TYPE dnssec_chain_query_success gauge
+dnssec_chain_query_success{role="parent",server="` + parent + `",zone="example.com"} 1
+dnssec_chain_query_success{role="parent",server="` + silent + `",zone="example.com"} 0
+dnssec_chain_query_success{role="zone",server="` + server + `",zone="example.com"} 1
+`
+
+	if err := testutil.CollectAndCompare(e, strings.NewReader(expected),
+		"dnssec_chain_ds_match", "dnssec_chain_ds_records", "dnssec_chain_query_success"); err != nil {
+		t.Fatalf("unexpected metrics: %v", err)
 	}
 
 }
@@ -412,6 +608,20 @@ func TestValidateChains(t *testing.T) {
 			name:    "server without a port",
 			chains:  []Chain{{Zone: "example.com", ParentServers: []string{"192.0.2.1"}, Servers: []string{"192.0.2.2:53"}}},
 			wantErr: "needs a port",
+		},
+		{
+			name:   "server is parent and zone",
+			chains: []Chain{{Zone: "example.com", ParentServers: []string{"192.0.2.1:53"}, Servers: []string{"192.0.2.1:53"}}},
+		},
+		{
+			name:    "parent server listed twice",
+			chains:  []Chain{{Zone: "example.com", ParentServers: []string{"192.0.2.1:53", "192.0.2.1:53"}, Servers: []string{"192.0.2.2:53"}}},
+			wantErr: "listed more than once in parent_servers",
+		},
+		{
+			name:    "zone server listed twice",
+			chains:  []Chain{{Zone: "example.com", ParentServers: []string{"192.0.2.1:53"}, Servers: []string{"192.0.2.2:53", "192.0.2.2:53"}}},
+			wantErr: "listed more than once in servers",
 		},
 		{
 			name: "duplicate chain",

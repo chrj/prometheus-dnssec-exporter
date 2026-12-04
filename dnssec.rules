@@ -63,5 +63,5 @@ groups:
     labels:
       urgency: warning
     annotations:
-      description: The exporter got no answer from {{$labels.server}} for {{$labels.zone}}. The chain is not checked on this server while the query fails.
+      description: The exporter got no authoritative answer from {{$labels.server}} ({{$labels.role}}) for {{$labels.zone}}. The chain is not checked on this server while the query fails.
       title: The chain check for {{$labels.zone}} cannot reach {{$labels.server}}
