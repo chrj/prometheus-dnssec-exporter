@@ -176,7 +176,25 @@ func (e *Exporter) queryAuthoritative(ctx context.Context, server, name string, 
 		}
 	}
 
+	// A server of the zone itself answers a DS query with no records, the AA
+	// bit and the SOA of the zone (RFC 4035, section 3.1.4.1). That answer comes
+	// from below the zone cut and says nothing about the DS set at the parent.
+	if qtype == dns.TypeDS && len(records) == 0 && hasSOA(response.Ns, name) {
+		return nil, nil, fmt.Errorf("%s DS: %s answers for the zone itself, not for its parent: list the servers of the parent zone in parent_servers", name, server)
+	}
+
 	return records, sigs, nil
+}
+
+// hasSOA reports whether the section holds the SOA of the zone name.
+func hasSOA(section []dns.RR, name string) bool {
+	for _, rr := range section {
+		if soa, ok := rr.(*dns.SOA); ok && strings.EqualFold(soa.Hdr.Name, name) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Values of the role label on dnssec_chain_query_success. A server can be

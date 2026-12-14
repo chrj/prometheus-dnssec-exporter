@@ -3,6 +3,7 @@ package main
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -65,6 +66,7 @@ func (k chainKey) sign(t *testing.T, rrset []dns.RR, expires time.Time) *dns.RRS
 // the zone server answers DNSKEY and SOA.
 type chainZoneData struct {
 	ds         []dns.RR
+	dsNs       []dns.RR // the authority section of the DS answer
 	dnskey     []dns.RR
 	dnskeySigs []dns.RR
 	soa        []dns.RR
@@ -78,17 +80,7 @@ func signedZone(t *testing.T) (chainZoneData, chainKey, chainKey) {
 	ksk := newChainKey(t, dns.ZONE|dns.SEP)
 	zsk := newChainKey(t, dns.ZONE)
 
-	soa := &dns.SOA{
-		Hdr:     dns.RR_Header{Name: chainZone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
-		Ns:      "ns1." + chainZone,
-		Mbox:    "hostmaster." + chainZone,
-		Serial:  1,
-		Refresh: 14400,
-		Retry:   3600,
-		Expire:  604800,
-		Minttl:  300,
-	}
-
+	soa := chainSOA(chainZone)
 	expires := time.Unix(2100000000, 0)
 	dnskey := []dns.RR{ksk.key, zsk.key}
 
@@ -99,6 +91,20 @@ func signedZone(t *testing.T) (chainZoneData, chainKey, chainKey) {
 		soa:        []dns.RR{soa},
 		soaSigs:    []dns.RR{zsk.sign(t, []dns.RR{soa}, expires)},
 	}, ksk, zsk
+}
+
+// chainSOA is a SOA record for the zone name.
+func chainSOA(name string) *dns.SOA {
+	return &dns.SOA{
+		Hdr:     dns.RR_Header{Name: name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+		Ns:      "ns1." + name,
+		Mbox:    "hostmaster." + name,
+		Serial:  1,
+		Refresh: 14400,
+		Retry:   3600,
+		Expire:  604800,
+		Minttl:  300,
+	}
 }
 
 // chainServerMode says how a test server answers.
@@ -126,6 +132,7 @@ func runChainServer(t *testing.T, data chainZoneData, mode chainServerMode) (str
 			switch msg.Question[0].Qtype {
 			case dns.TypeDS:
 				reply.Answer = append(reply.Answer, data.ds...)
+				reply.Ns = append(reply.Ns, data.dsNs...)
 			case dns.TypeDNSKEY:
 				reply.Answer = append(append(reply.Answer, data.dnskey...), data.dnskeySigs...)
 			case dns.TypeSOA:
@@ -319,6 +326,54 @@ func TestChainNoDSAtParent(t *testing.T) {
 
 	if got := chainValue(t, e, "dnssec_chain_ds_match"); got != 0 {
 		t.Fatalf("ds_match = %v, want 0", got)
+	}
+
+}
+
+// A parent without a DS for the zone answers NODATA with its own SOA. A server
+// of the zone itself answers a DS query the same way, also with the AA bit, but
+// with the SOA of the zone (RFC 4035, section 3.1.4.1). Only the first answer
+// comes from the parent. The second must count as a failed query. Otherwise a
+// server of the zone in parent_servers reports a broken chain.
+func TestChainEmptyDSAnswer(t *testing.T) {
+
+	tests := []struct {
+		name          string
+		soa           string
+		parentSuccess int
+		dsSeries      int
+	}{
+		{name: "SOA of the parent", soa: "com.", parentSuccess: 1, dsSeries: 1},
+		{name: "SOA of the zone itself", soa: chainZone, parentSuccess: 0, dsSeries: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+
+			data, _, _ := signedZone(t)
+			data.ds = nil
+			data.dsNs = []dns.RR{chainSOA(tt.soa)}
+
+			e, parent, server := chainExporter(t, data)
+
+			expected := fmt.Sprintf(`
+# HELP dnssec_chain_query_success Did the server answer the queries for the chain check
+# TYPE dnssec_chain_query_success gauge
+dnssec_chain_query_success{role="parent",server="%s",zone="example.com"} %d
+dnssec_chain_query_success{role="zone",server="%s",zone="example.com"} 1
+`, parent, tt.parentSuccess, server)
+
+			if err := testutil.CollectAndCompare(e, strings.NewReader(expected), "dnssec_chain_query_success"); err != nil {
+				t.Fatalf("unexpected metrics: %v", err)
+			}
+
+			for _, name := range []string{"dnssec_chain_ds_records", "dnssec_chain_ds_match"} {
+				if count := testutil.CollectAndCount(e, name); count != tt.dsSeries {
+					t.Fatalf("%s: got %d series, want %d", name, count, tt.dsSeries)
+				}
+			}
+
+		})
 	}
 
 }

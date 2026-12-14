@@ -92,6 +92,8 @@ authoritative server, without recursion, so no resolver cache is involved.
   authoritative answer. Reported for every parent server (`role="parent"`) and
   every server of the zone (`role="zone"`). A server that is authoritative for
   both appears once per role. An answer without the AA bit counts as a failure.
+  So does a parent server that answers the DS query with the SOA of the zone
+  itself: it is a server of the zone, not of the parent.
 * `dnssec_chain_ds_records{zone}`: the number of DS records at the parent, from
   the first parent server that answered. 0 means the zone is not anchored.
 * `dnssec_chain_dnskey_records{server,zone}`: the number of DNSKEY records the
