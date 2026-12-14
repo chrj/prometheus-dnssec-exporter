@@ -115,9 +115,12 @@ answer cannot use up the `-timeout` for the others.
 
 The exporter verifies signatures with
 [miekg/dns](https://github.com/miekg/dns), which does not support every
-algorithm. ED448 (algorithm 16) is an example. When a signature uses such an
-algorithm and no other signature verifies, `dnssec_chain_ds_match` and
-`dnssec_chain_soa_signature_valid` are absent, and the exporter logs a warning.
+algorithm. ED448 (algorithm 16) is an example. `dnssec_chain_ds_match` and
+`dnssec_chain_soa_signature_valid` each check their own signatures. When no
+signature of a check verifies and some use such an algorithm, the metric of
+that check is absent, and the exporter logs a warning. For example, with an
+ED448 KSK and an ECDSA ZSK, `dnssec_chain_ds_match` is absent, but
+`dnssec_chain_soa_signature_valid` is still reported.
 
 ### Gauge: `dnssec_zone_record_resolves`
 
