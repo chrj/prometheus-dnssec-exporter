@@ -11,27 +11,7 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      # On a pull request, start from the head of the branch. The next step
-      # merges the base branch into it.
-      - &checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-
-      # GitHub merges a pull request into its base branch when the event
-      # occurs, and a rerun uses that same merge. This step merges the base
-      # branch as it is now. Thus each run tests the code that a merge gives.
-      - &merge-base
-        name: Merge the current base branch
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags origin "$BASE_REF"
-          echo "Merging $BASE_REF at $(git rev-parse --short "origin/$BASE_REF") into the pull request"
-          git -c user.name=ci -c user.email=ci@invalid merge --no-edit "origin/$BASE_REF"
-
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -41,8 +21,7 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - *checkout
-      - *merge-base
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -74,8 +53,7 @@ jobs:
     name: Vulnerabilities
     runs-on: ubuntu-latest
     steps:
-      - *checkout
-      - *merge-base
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
