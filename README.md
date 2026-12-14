@@ -113,6 +113,12 @@ it. When no parent server answers, `dnssec_chain_ds_records` and
 a broken chain. All servers are asked at the same time, so one that does not
 answer cannot use up the `-timeout` for the others.
 
+The exporter verifies signatures with
+[miekg/dns](https://github.com/miekg/dns), which does not support every
+algorithm. ED448 (algorithm 16) is an example. When a signature uses such an
+algorithm and no other signature verifies, `dnssec_chain_ds_match` and
+`dnssec_chain_soa_signature_valid` are absent, and the exporter logs a warning.
+
 ### Gauge: `dnssec_zone_record_resolves`
 
 Does the record resolve using the specified DNSSEC enabled resolvers.

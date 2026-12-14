@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"strings"
@@ -374,6 +376,67 @@ dnssec_chain_query_success{role="zone",server="%s",zone="example.com"} 1
 			}
 
 		})
+	}
+
+}
+
+// unverifiableZone is a zone with a key of an algorithm that miekg/dns cannot
+// verify. The library cannot make signatures for it either, so the key and the
+// signatures are fixed bytes.
+func unverifiableZone() chainZoneData {
+
+	key := &dns.DNSKEY{
+		Hdr:       dns.RR_Header{Name: chainZone, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+		Algorithm: dns.ED448,
+		Flags:     dns.ZONE | dns.SEP,
+		Protocol:  3,
+		PublicKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 57)),
+	}
+
+	sign := func(rrset []dns.RR) *dns.RRSIG {
+		hdr := rrset[0].Header()
+
+		return &dns.RRSIG{
+			Hdr:         dns.RR_Header{Name: hdr.Name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: hdr.Ttl},
+			TypeCovered: hdr.Rrtype,
+			Algorithm:   dns.ED448,
+			Labels:      uint8(dns.CountLabel(hdr.Name)),
+			OrigTtl:     hdr.Ttl,
+			Expiration:  2100000000,
+			Inception:   uint32(time.Now().Add(-time.Hour).Unix()),
+			KeyTag:      key.KeyTag(),
+			SignerName:  chainZone,
+			Signature:   base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 114)),
+		}
+	}
+
+	soa := chainSOA(chainZone)
+	dnskey := []dns.RR{key}
+
+	return chainZoneData{
+		ds:         []dns.RR{key.ToDS(dns.SHA256)},
+		dnskey:     dnskey,
+		dnskeySigs: []dns.RR{sign(dnskey)},
+		soa:        []dns.RR{soa},
+		soaSigs:    []dns.RR{sign([]dns.RR{soa})},
+	}
+}
+
+// miekg/dns cannot verify every algorithm, for example ED448. The exporter does
+// not know if such a zone is broken, so ds_match and soa_signature_valid must be
+// absent, not 0.
+func TestChainUnverifiableAlgorithm(t *testing.T) {
+
+	e, _, _ := chainExporter(t, unverifiableZone())
+
+	for _, name := range []string{"dnssec_chain_ds_match", "dnssec_chain_soa_signature_valid"} {
+		if count := testutil.CollectAndCount(e, name); count != 0 {
+			t.Fatalf("expected no %s series for an algorithm that cannot be verified, got %d", name, count)
+		}
+	}
+
+	if got := chainValue(t, e, "dnssec_chain_dnskey_records"); got != 1 {
+		t.Fatalf("dnskey_records = %v, want 1", got)
 	}
 
 }
