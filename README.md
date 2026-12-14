@@ -92,6 +92,8 @@ authoritative server, without recursion, so no resolver cache is involved.
   authoritative answer. Reported for every parent server (`role="parent"`) and
   every server of the zone (`role="zone"`). A server that is authoritative for
   both appears once per role. An answer without the AA bit counts as a failure.
+  So does a parent server that answers the DS query with the SOA of the zone
+  itself: it is a server of the zone, not of the parent.
 * `dnssec_chain_ds_records{zone}`: the number of DS records at the parent, from
   the first parent server that answered. 0 means the zone is not anchored.
 * `dnssec_chain_dnskey_records{server,zone}`: the number of DNSKEY records the
@@ -110,6 +112,15 @@ it. When no parent server answers, `dnssec_chain_ds_records` and
 `dnssec_chain_ds_match` are absent, so an outage at the parent does not look like
 a broken chain. All servers are asked at the same time, so one that does not
 answer cannot use up the `-timeout` for the others.
+
+The exporter verifies signatures with
+[miekg/dns](https://github.com/miekg/dns), which does not support every
+algorithm. ED448 (algorithm 16) is an example. `dnssec_chain_ds_match` and
+`dnssec_chain_soa_signature_valid` each check their own signatures. When no
+signature of a check verifies and some use such an algorithm, the metric of
+that check is absent, and the exporter logs a warning. For example, with an
+ED448 KSK and an ECDSA ZSK, `dnssec_chain_ds_match` is absent, but
+`dnssec_chain_soa_signature_valid` is still reported.
 
 ### Gauge: `dnssec_zone_record_resolves`
 

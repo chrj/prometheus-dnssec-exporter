@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -176,7 +178,25 @@ func (e *Exporter) queryAuthoritative(ctx context.Context, server, name string, 
 		}
 	}
 
+	// A server of the zone itself answers a DS query with no records, the AA
+	// bit and the SOA of the zone (RFC 4035, section 3.1.4.1). That answer comes
+	// from below the zone cut and says nothing about the DS set at the parent.
+	if qtype == dns.TypeDS && len(records) == 0 && hasSOA(response.Ns, name) {
+		return nil, nil, fmt.Errorf("%s DS: %s answers for the zone itself, not for its parent: list the servers of the parent zone in parent_servers", name, server)
+	}
+
 	return records, sigs, nil
+}
+
+// hasSOA reports whether the section holds the SOA of the zone name.
+func hasSOA(section []dns.RR, name string) bool {
+	for _, rr := range section {
+		if soa, ok := rr.(*dns.SOA); ok && strings.EqualFold(soa.Hdr.Name, name) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Values of the role label on dnssec_chain_query_success. A server can be
@@ -353,16 +373,12 @@ func (e *Exporter) collectChainServer(ctx context.Context, ch chan<- prometheus.
 	// Without a DS answer from any parent server there is nothing to compare
 	// against, so the match is unknown rather than false.
 	if dsKnown {
-		ch <- prometheus.MustNewConstMetric(
-			e.chain.dsMatch, prometheus.GaugeValue, boolValue(anchored(zone, ds, keys, keyRecords, keySigs, now)),
-			server, chain.Zone,
-		)
+		e.reportVerdict(ch, e.chain.dsMatch, "dnssec_chain_ds_match",
+			anchored(zone, ds, keys, keyRecords, keySigs, now), keys, chain.Zone, server)
 	}
 
-	ch <- prometheus.MustNewConstMetric(
-		e.chain.soaValid, prometheus.GaugeValue, boolValue(signedByAny(zone, soaRecords, soaSigs, keys, now)),
-		server, chain.Zone,
-	)
+	e.reportVerdict(ch, e.chain.soaValid, "dnssec_chain_soa_signature_valid",
+		signedByAny(zone, soaRecords, soaSigs, keys, now), keys, chain.Zone, server)
 
 	var earliest time.Time
 
@@ -381,11 +397,27 @@ func (e *Exporter) collectChainServer(ctx context.Context, ch chan<- prometheus.
 	}
 }
 
-// anchored reports whether a DS record from the parent matches a DNSKEY on the
+// verdict is the result of a signature check. The values are in order: a
+// better result has a higher value, so max gives the best of two results.
+type verdict int
+
+const (
+	// invalid means that no signature verifies.
+	invalid verdict = iota
+	// unverifiable means that no signature verifies, but some use an
+	// algorithm that miekg/dns cannot verify. The check has no result.
+	unverifiable
+	// valid means that a signature verifies.
+	valid
+)
+
+// anchored checks whether a DS record from the parent matches a DNSKEY on the
 // server by its digest, and that key signs the DNSKEY RRset with a signature
 // that verifies and is valid now. A matching key tag alone is not enough: the
 // tag is a 16 bit checksum and says nothing about the signature.
-func anchored(zone string, ds []*dns.DS, keys []*dns.DNSKEY, keyRecords []dns.RR, keySigs []*dns.RRSIG, now time.Time) bool {
+func anchored(zone string, ds []*dns.DS, keys []*dns.DNSKEY, keyRecords []dns.RR, keySigs []*dns.RRSIG, now time.Time) verdict {
+	result := invalid
+
 	for _, d := range ds {
 		for _, key := range keys {
 			if key.KeyTag() != d.KeyTag || key.Algorithm != d.Algorithm {
@@ -397,32 +429,38 @@ func anchored(zone string, ds []*dns.DS, keys []*dns.DNSKEY, keyRecords []dns.RR
 				continue
 			}
 
-			if signedBy(zone, keyRecords, keySigs, key, now) {
-				return true
+			result = max(result, signedBy(zone, keyRecords, keySigs, key, now))
+			if result == valid {
+				return valid
 			}
 		}
 	}
 
-	return false
+	return result
 }
 
-// signedByAny reports whether one of the keys validly signs the RRset.
-func signedByAny(zone string, rrset []dns.RR, sigs []*dns.RRSIG, keys []*dns.DNSKEY, now time.Time) bool {
+// signedByAny checks whether one of the keys validly signs the RRset.
+func signedByAny(zone string, rrset []dns.RR, sigs []*dns.RRSIG, keys []*dns.DNSKEY, now time.Time) verdict {
+	result := invalid
+
 	for _, key := range keys {
-		if signedBy(zone, rrset, sigs, key, now) {
-			return true
+		result = max(result, signedBy(zone, rrset, sigs, key, now))
+		if result == valid {
+			return valid
 		}
 	}
 
-	return false
+	return result
 }
 
-// signedBy reports whether one of the signatures is made by the key, verifies
+// signedBy checks whether one of the signatures is made by the key, verifies
 // over the RRset and is valid now.
-func signedBy(zone string, rrset []dns.RR, sigs []*dns.RRSIG, key *dns.DNSKEY, now time.Time) bool {
+func signedBy(zone string, rrset []dns.RR, sigs []*dns.RRSIG, key *dns.DNSKEY, now time.Time) verdict {
 	if len(rrset) == 0 {
-		return false
+		return invalid
 	}
+
+	result := invalid
 
 	for _, sig := range sigs {
 		if sig.KeyTag != key.KeyTag() || sig.Algorithm != key.Algorithm || !strings.EqualFold(sig.SignerName, zone) {
@@ -433,18 +471,53 @@ func signedBy(zone string, rrset []dns.RR, sigs []*dns.RRSIG, key *dns.DNSKEY, n
 			continue
 		}
 
-		if sig.Verify(key, rrset) == nil {
-			return true
+		err := sig.Verify(key, rrset)
+		if err == nil {
+			return valid
+		}
+
+		if errors.Is(err, dns.ErrAlg) {
+			result = unverifiable
 		}
 	}
 
-	return false
+	return result
 }
 
-func boolValue(b bool) float64 {
-	if b {
-		return 1
+// reportVerdict sends 1 for a valid and 0 for an invalid verdict. For an
+// unverifiable verdict it sends nothing, because the exporter cannot tell if
+// the chain is broken.
+func (e *Exporter) reportVerdict(ch chan<- prometheus.Metric, desc *prometheus.Desc, metric string, v verdict, keys []*dns.DNSKEY, zone, server string) {
+	switch v {
+	case valid:
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1, server, zone)
+	case invalid:
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 0, server, zone)
+	case unverifiable:
+		e.logger.Warn("cannot verify the signatures: miekg/dns does not support the key algorithm",
+			"zone", zone,
+			"server", server,
+			"metric", metric,
+			"algorithms", keyAlgorithms(keys),
+		)
+	}
+}
+
+// keyAlgorithms gives the names of the algorithms of the keys, without
+// duplicates.
+func keyAlgorithms(keys []*dns.DNSKEY) []string {
+	var names []string
+
+	for _, key := range keys {
+		name := dns.AlgorithmToString[key.Algorithm]
+		if name == "" {
+			name = strconv.Itoa(int(key.Algorithm))
+		}
+
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
 	}
 
-	return 0
+	return names
 }

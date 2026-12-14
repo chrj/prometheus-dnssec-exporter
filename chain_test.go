@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"encoding/base64"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -65,6 +68,7 @@ func (k chainKey) sign(t *testing.T, rrset []dns.RR, expires time.Time) *dns.RRS
 // the zone server answers DNSKEY and SOA.
 type chainZoneData struct {
 	ds         []dns.RR
+	dsNs       []dns.RR // the authority section of the DS answer
 	dnskey     []dns.RR
 	dnskeySigs []dns.RR
 	soa        []dns.RR
@@ -78,17 +82,7 @@ func signedZone(t *testing.T) (chainZoneData, chainKey, chainKey) {
 	ksk := newChainKey(t, dns.ZONE|dns.SEP)
 	zsk := newChainKey(t, dns.ZONE)
 
-	soa := &dns.SOA{
-		Hdr:     dns.RR_Header{Name: chainZone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
-		Ns:      "ns1." + chainZone,
-		Mbox:    "hostmaster." + chainZone,
-		Serial:  1,
-		Refresh: 14400,
-		Retry:   3600,
-		Expire:  604800,
-		Minttl:  300,
-	}
-
+	soa := chainSOA(chainZone)
 	expires := time.Unix(2100000000, 0)
 	dnskey := []dns.RR{ksk.key, zsk.key}
 
@@ -99,6 +93,20 @@ func signedZone(t *testing.T) (chainZoneData, chainKey, chainKey) {
 		soa:        []dns.RR{soa},
 		soaSigs:    []dns.RR{zsk.sign(t, []dns.RR{soa}, expires)},
 	}, ksk, zsk
+}
+
+// chainSOA is a SOA record for the zone name.
+func chainSOA(name string) *dns.SOA {
+	return &dns.SOA{
+		Hdr:     dns.RR_Header{Name: name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+		Ns:      "ns1." + name,
+		Mbox:    "hostmaster." + name,
+		Serial:  1,
+		Refresh: 14400,
+		Retry:   3600,
+		Expire:  604800,
+		Minttl:  300,
+	}
 }
 
 // chainServerMode says how a test server answers.
@@ -126,6 +134,7 @@ func runChainServer(t *testing.T, data chainZoneData, mode chainServerMode) (str
 			switch msg.Question[0].Qtype {
 			case dns.TypeDS:
 				reply.Answer = append(reply.Answer, data.ds...)
+				reply.Ns = append(reply.Ns, data.dsNs...)
 			case dns.TypeDNSKEY:
 				reply.Answer = append(append(reply.Answer, data.dnskey...), data.dnskeySigs...)
 			case dns.TypeSOA:
@@ -319,6 +328,162 @@ func TestChainNoDSAtParent(t *testing.T) {
 
 	if got := chainValue(t, e, "dnssec_chain_ds_match"); got != 0 {
 		t.Fatalf("ds_match = %v, want 0", got)
+	}
+
+}
+
+// A parent without a DS for the zone answers NODATA with its own SOA. A server
+// of the zone itself answers a DS query the same way, also with the AA bit, but
+// with the SOA of the zone (RFC 4035, section 3.1.4.1). Only the first answer
+// comes from the parent. The second must count as a failed query. Otherwise a
+// server of the zone in parent_servers reports a broken chain.
+func TestChainEmptyDSAnswer(t *testing.T) {
+
+	tests := []struct {
+		name          string
+		soa           string
+		parentSuccess int
+		dsSeries      int
+	}{
+		{name: "SOA of the parent", soa: "com.", parentSuccess: 1, dsSeries: 1},
+		{name: "SOA of the zone itself", soa: chainZone, parentSuccess: 0, dsSeries: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+
+			data, _, _ := signedZone(t)
+			data.ds = nil
+			data.dsNs = []dns.RR{chainSOA(tt.soa)}
+
+			e, parent, server := chainExporter(t, data)
+
+			expected := fmt.Sprintf(`
+# HELP dnssec_chain_query_success Did the server answer the queries for the chain check
+# TYPE dnssec_chain_query_success gauge
+dnssec_chain_query_success{role="parent",server="%s",zone="example.com"} %d
+dnssec_chain_query_success{role="zone",server="%s",zone="example.com"} 1
+`, parent, tt.parentSuccess, server)
+
+			if err := testutil.CollectAndCompare(e, strings.NewReader(expected), "dnssec_chain_query_success"); err != nil {
+				t.Fatalf("unexpected metrics: %v", err)
+			}
+
+			for _, name := range []string{"dnssec_chain_ds_records", "dnssec_chain_ds_match"} {
+				if count := testutil.CollectAndCount(e, name); count != tt.dsSeries {
+					t.Fatalf("%s: got %d series, want %d", name, count, tt.dsSeries)
+				}
+			}
+
+		})
+	}
+
+}
+
+// unverifiableKey is a KSK of an algorithm that miekg/dns cannot verify, and a
+// function that signs an RRset with it. The library cannot make signatures for
+// it either, so the key and the signatures are fixed bytes.
+func unverifiableKey() (*dns.DNSKEY, func([]dns.RR) *dns.RRSIG) {
+
+	key := &dns.DNSKEY{
+		Hdr:       dns.RR_Header{Name: chainZone, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+		Algorithm: dns.ED448,
+		Flags:     dns.ZONE | dns.SEP,
+		Protocol:  3,
+		PublicKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 57)),
+	}
+
+	sign := func(rrset []dns.RR) *dns.RRSIG {
+		hdr := rrset[0].Header()
+
+		return &dns.RRSIG{
+			Hdr:         dns.RR_Header{Name: hdr.Name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: hdr.Ttl},
+			TypeCovered: hdr.Rrtype,
+			Algorithm:   dns.ED448,
+			Labels:      uint8(dns.CountLabel(hdr.Name)),
+			OrigTtl:     hdr.Ttl,
+			Expiration:  2100000000,
+			Inception:   uint32(time.Now().Add(-time.Hour).Unix()),
+			KeyTag:      key.KeyTag(),
+			SignerName:  chainZone,
+			Signature:   base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 114)),
+		}
+	}
+
+	return key, sign
+}
+
+// unverifiableZone is a zone with one key, of an algorithm that miekg/dns
+// cannot verify. The key signs both the DNSKEY RRset and the SOA.
+func unverifiableZone(*testing.T) chainZoneData {
+
+	key, sign := unverifiableKey()
+	soa := chainSOA(chainZone)
+	dnskey := []dns.RR{key}
+
+	return chainZoneData{
+		ds:         []dns.RR{key.ToDS(dns.SHA256)},
+		dnskey:     dnskey,
+		dnskeySigs: []dns.RR{sign(dnskey)},
+		soa:        []dns.RR{soa},
+		soaSigs:    []dns.RR{sign([]dns.RR{soa})},
+	}
+}
+
+// mixedAlgorithmZone is signedZone with a KSK of an algorithm that miekg/dns
+// cannot verify. The ZSK is still ECDSA and signs the SOA.
+func mixedAlgorithmZone(t *testing.T) chainZoneData {
+
+	data, _, zsk := signedZone(t)
+	ksk, sign := unverifiableKey()
+
+	data.dnskey = []dns.RR{ksk, zsk.key}
+	data.dnskeySigs = []dns.RR{sign(data.dnskey)}
+	data.ds = []dns.RR{ksk.ToDS(dns.SHA256)}
+
+	return data
+}
+
+// miekg/dns cannot verify every algorithm, for example ED448. The exporter does
+// not know if a check over such signatures fails, so the metric of that check
+// must be absent, not 0. Each check stands alone: a ZSK that can be verified
+// still gives a result for the SOA.
+func TestChainUnverifiableAlgorithm(t *testing.T) {
+
+	tests := []struct {
+		name      string
+		zone      func(t *testing.T) chainZoneData
+		dnskeys   float64
+		soaSeries int
+	}{
+		{name: "every key is ED448", zone: unverifiableZone, dnskeys: 1, soaSeries: 0},
+		{name: "ED448 KSK and ECDSA ZSK", zone: mixedAlgorithmZone, dnskeys: 2, soaSeries: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+
+			e, _, _ := chainExporter(t, tt.zone(t))
+
+			if count := testutil.CollectAndCount(e, "dnssec_chain_ds_match"); count != 0 {
+				t.Fatalf("expected no ds_match series for a KSK that cannot be verified, got %d", count)
+			}
+
+			if count := testutil.CollectAndCount(e, "dnssec_chain_soa_signature_valid"); count != tt.soaSeries {
+				t.Fatalf("soa_signature_valid: got %d series, want %d", count, tt.soaSeries)
+			}
+
+			if tt.soaSeries == 1 {
+				if got := chainValue(t, e, "dnssec_chain_soa_signature_valid"); got != 1 {
+					t.Fatalf("soa_signature_valid = %v, want 1", got)
+				}
+			}
+
+			if got := chainValue(t, e, "dnssec_chain_dnskey_records"); got != tt.dnskeys {
+				t.Fatalf("dnskey_records = %v, want %v", got, tt.dnskeys)
+			}
+
+		})
 	}
 
 }
