@@ -27,8 +27,26 @@ func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (sign
 	msg := &dns.Msg{}
 	msg.SetAxfr(dns.Fqdn(zone.Zone))
 
+	// Dial with the scrape context, since Transfer.In does not accept one.
+	client := &dns.Client{Net: "tcp", Timeout: e.timeout}
+	conn, err := client.DialContext(ctx, server)
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return earliest, fmt.Errorf("start transfer: %w", err)
+	}
+
+	// The library resets its read deadline before each envelope. Closing the
+	// connection on cancellation enforces the overall scrape deadline instead.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() {
+		stop()
+		_ = conn.Close()
+	}()
+
 	tr := &dns.Transfer{
-		DialTimeout:  e.timeout,
+		Conn:         conn,
 		ReadTimeout:  e.timeout,
 		WriteTimeout: e.timeout,
 	}
@@ -42,6 +60,9 @@ func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (sign
 
 	envelopes, err := tr.In(msg, server)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return earliest, fmt.Errorf("start transfer: %w", err)
 	}
 
@@ -83,6 +104,11 @@ func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (sign
 				expires:    expires,
 			}
 		}
+	}
+
+	// Prefer the context cause over the socket error caused by closing it.
+	if ctx.Err() != nil {
+		transferErr = ctx.Err()
 	}
 
 	if transferErr != nil {
