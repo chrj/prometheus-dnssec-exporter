@@ -28,8 +28,7 @@ func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (sign
 	msg.SetAxfr(dns.Fqdn(zone.Zone))
 
 	// Dial with the scrape context, since Transfer.In does not accept one.
-	client := &dns.Client{Net: "tcp", Timeout: e.timeout}
-	conn, err := client.DialContext(ctx, server)
+	conn, err := e.dnsClient.DialContext(ctx, server)
 	if err != nil {
 		if ctx.Err() != nil {
 			err = ctx.Err()
@@ -66,6 +65,12 @@ func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (sign
 		return earliest, fmt.Errorf("start transfer: %w", err)
 	}
 
+	return readTransfer(ctx, envelopes)
+}
+
+// readTransfer collects the earliest signature from the completed transfer.
+func readTransfer(ctx context.Context, envelopes <-chan *dns.Envelope) (signature, error) {
+	var earliest signature
 	// The channel must be drained to the end, or the reading goroutine inside
 	// the library never stops. Record the first error and keep reading.
 	var transferErr error
@@ -106,12 +111,12 @@ func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (sign
 		}
 	}
 
-	// Prefer the context cause over the socket error caused by closing it.
-	if ctx.Err() != nil {
-		transferErr = ctx.Err()
-	}
-
 	if transferErr != nil {
+		// Prefer the context cause over the socket error caused by closing it,
+		// but do not turn a completed successful transfer into a failure.
+		if err := ctx.Err(); err != nil {
+			transferErr = err
+		}
 		return signature{}, fmt.Errorf("read zone: %w", transferErr)
 	}
 

@@ -467,3 +467,41 @@ dnssec_zone_transfer_success{server="` + addr + `",zone="example.com"} 0
 		t.Fatal("transfer connection was not closed")
 	}
 }
+
+// cancelAfterEnvelopeContext cancels just after the first successful
+// cancellation check in readTransfer. This models cancellation while the
+// final, already received envelope is being processed, without sleeping or
+// depending on the scheduler.
+type cancelAfterEnvelopeContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (ctx cancelAfterEnvelopeContext) Err() error {
+	err := ctx.Context.Err()
+	ctx.cancel()
+	return err
+}
+
+func TestReadTransferCompletedBeforeCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	expiration := time.Unix(2000000000, 0)
+	envelopes := make(chan *dns.Envelope, 1)
+	envelopes <- &dns.Envelope{RR: []dns.RR{&dns.RRSIG{
+		Hdr:         dns.RR_Header{Name: "a.example.com.", Rrtype: dns.TypeRRSIG},
+		TypeCovered: dns.TypeA,
+		Expiration:  uint32(expiration.Unix()),
+	}}}
+	close(envelopes)
+
+	got, err := readTransfer(cancelAfterEnvelopeContext{Context: ctx, cancel: cancel}, envelopes)
+	want := signature{record: "a.example.com.", recordType: "A", expires: expiration}
+	if err != nil || got != want {
+		t.Fatalf("completed transfer returned %v, %v; want %v, nil", got, err, want)
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal("test context did not cancel")
+	}
+}
