@@ -6,6 +6,44 @@ Check for validity and expiration in DNSSEC signatures and expose metrics for Pr
 
     $ go install github.com/chrj/prometheus-dnssec-exporter@latest
 
+### Container
+
+Each release has an image for `linux/amd64`, `linux/arm64` and `linux/arm/v7`.
+
+The container runs as the user ID 65532, not as root. This user must be able to
+read the configuration file. If the file holds a TSIG key, do not make it
+readable for all users. Give it to this user:
+
+    $ sudo chown 65532 /etc/dnssec-checks
+    $ sudo chmod 400 /etc/dnssec-checks
+
+1. Write your [configuration file](#configuration), for example
+   `/etc/dnssec-checks`.
+2. Start the exporter:
+
+       $ docker run -d --name dnssec-exporter --restart unless-stopped \
+           -p 9204:9204 \
+           -v /etc/dnssec-checks:/etc/dnssec-checks:ro \
+           ghcr.io/chrj/prometheus-dnssec-exporter:latest
+
+3. Read the log:
+
+       $ docker logs dnssec-exporter
+
+To use other flags, add them after the name of the image.
+
+| Tag | Image |
+|---|---|
+| `0.1.0` | One release. This tag does not change. |
+| `0.1` | The newest `0.1.x` release. |
+| `latest` | The newest release. |
+
+Each image has a signed attestation of its source and one with the list of its
+contents (SBOM). To make sure that an image comes from this repository, use the
+GitHub CLI:
+
+    $ gh attestation verify oci://ghcr.io/chrj/prometheus-dnssec-exporter:latest --owner chrj
+
 ## Usage
 
     Usage of prometheus-dnssec-exporter:
@@ -17,6 +55,8 @@ Check for validity and expiration in DNSSEC signatures and expose metrics for Pr
         	Resolvers to use (comma separated) (default "8.8.8.8:53,1.1.1.1:53")
       -timeout duration
         	Timeout for network operations (default 10s)
+      -version
+        	Print the version, then stop
 
 You can give resolvers with or without a port. `8.8.8.8` and `8.8.8.8:53` are
 equal.
@@ -244,3 +284,21 @@ valid. See this [sample alert definition](dnssec.rules).
 The sample alerts use a `for` window of 15 minutes. A shorter window pages on a
 single failed scrape, because a temporary resolver failure makes the metric
 absent.
+
+## Development
+
+    $ make build
+    $ make test
+    $ make lint
+    $ make docker
+
+### Releases
+
+[release-please](https://github.com/googleapis/release-please) reads the titles
+of the merged pull requests, which must be
+[conventional commits](https://www.conventionalcommits.org). It keeps a release
+pull request with the next version and the changelog. The merge of that pull
+request makes the tag and the GitHub release. The tag then starts the workflow
+that publishes the image.
+
+Before 1.0, a breaking change increases the second number and not the first one.
