@@ -83,7 +83,12 @@ func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
-	ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
+	e.collect(context.Background(), ch)
+}
+
+// collect runs all checks. They stop after the timeout, or when ctx ends.
+func (e *Exporter) collect(ctx context.Context, ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -109,6 +114,27 @@ func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	wg.Wait()
+}
+
+// exchange sends a query and returns the response. The library observes only the
+// deadline of a context, so a cancelled one closes the connection.
+func (e *Exporter) exchange(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
+	conn, err := e.dnsClient.DialContext(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = conn.Close() }()
+
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	response, _, err := e.dnsClient.ExchangeWithConnContext(ctx, msg, conn)
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	return response, err
 }
 
 func (e *Exporter) collectRecord(ctx context.Context, ch chan<- prometheus.Metric, rec Record, resolver string) {

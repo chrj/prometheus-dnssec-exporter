@@ -65,6 +65,12 @@ The exporter reads its configuration file once at start. If the file is missing,
 has a syntax error, or lists a record with an unknown type, the exporter stops
 with an error.
 
+The queries of a scrape take at most `-timeout`. Prometheus sends its own
+`scrape_timeout` with each scrape. If that is shorter, the exporter stops the
+queries 0.5 seconds before it, so one resolver that does not answer does not cost
+you the metrics of the others. The queries also stop when the client closes the
+connection.
+
 The exporter stops on `SIGINT` or `SIGTERM`. Scrapes that are in progress get up
 to 10 seconds to finish.
 
