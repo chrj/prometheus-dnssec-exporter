@@ -1,0 +1,6 @@
+.git
+.github
+bin
+prometheus-dnssec-exporter
+*.pem
+*.key
