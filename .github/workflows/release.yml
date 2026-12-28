@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  # To publish a tag again, run this workflow from the Actions tab and select
+  # the tag in "Use workflow from". A manual run publishes only the full
+  # version tag, so that an older release cannot take over 1.2, 1 or latest.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  # id-token gets the Sigstore certificate that signs the attestation, and
+  # attestations stores it.
+  id-token: write
+  attestations: write
+
+jobs:
+  image:
+    name: Publish image
+    # The image tags come from the version in the tag name.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The base image of the final stage, from the last FROM line of the
+      # Dockerfile, for the OCI base.name annotation. If the line pins a digest
+      # (name@sha256:...), the digest is also given as base.digest.
+      - id: base
+        name: Read the base image
+        run: |
+          base=$(awk '/^FROM / { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { image = $i; break } } END { print image }' Dockerfile)
+          if [ -z "$base" ]; then
+            echo "::error::No FROM line in the Dockerfile"
+            exit 1
+          fi
+          {
+            echo "metadata<<EOF"
+            echo "org.opencontainers.image.base.name=${base%@*}"
+            case "$base" in
+              *@sha256:*) echo "org.opencontainers.image.base.digest=${base#*@}" ;;
+            esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # For a tag push of v1.2.3 the tags are 1.2.3, 1.2, 1 and latest. Before
+      # 1.0, there is no major tag, because a 0 tag would hold every 0.x
+      # release. A manual run publishes only 1.2.3.
+      #
+      # The annotations (description, source, license and more) go on the image
+      # index too. For a multi-platform image, the ghcr.io package page reads
+      # the description from the index, not from the labels. The labels and
+      # annotations inputs add the OCI keys that metadata-action does not set.
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=${{ github.event_name == 'push' && 'auto' || 'false' }}
+          labels: |
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}#readme
+            org.opencontainers.image.authors=Christian Joergensen
+            ${{ steps.base.outputs.metadata }}
+          annotations: |
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}#readme
+            org.opencontainers.image.authors=Christian Joergensen
+            ${{ steps.base.outputs.metadata }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{major}},enable=${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v0.') }}
+
+      # Keep the platforms in sync with the Docker Build job in ci.yml.
+      # BuildKit provenance is off: it adds an "unknown/unknown" entry for each
+      # platform to the image index. The attest step makes signed provenance
+      # instead.
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # The tag with its v, which is also the version that go install gives.
+          build-args: VERSION=${{ github.ref_name }}
+
+      # The attestation is signed with Sigstore and stored by GitHub, not in the
+      # registry, so the package page shows only the platforms. Check it with:
+      # gh attestation verify oci://ghcr.io/chrj/prometheus-dnssec-exporter:<tag> --owner chrj
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: false
+
+      # The SBOM lists what is in the image: the Go modules of the binary and
+      # the packages of the base image. syft reads the image from the registry,
+      # for the platform of the runner. The other platforms have the same
+      # packages. The pinned action version also pins the syft version. The
+      # attestation below stores the SBOM, so the action uploads nothing.
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # Like the provenance, the SBOM attestation is signed with Sigstore and
+      # stored by GitHub.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: false
