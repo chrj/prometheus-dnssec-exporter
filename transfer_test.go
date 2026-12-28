@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -295,4 +297,211 @@ func TestZoneTransferUnsignedZone(t *testing.T) {
 		t.Fatalf("expected no expiry series for an unsigned zone, got %d", count)
 	}
 
+}
+
+// runStalledZoneServer sends an opening SOA and then waits for the client to
+// close the TCP connection, or sends a bounded trickle of records. It never
+// contacts a real DNS server.
+func runStalledZoneServer(t *testing.T, trickle bool) (string, <-chan struct{}, <-chan struct{}) {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	started, closed := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(closed)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		stop := context.AfterFunc(t.Context(), func() { _ = conn.Close() })
+		defer stop()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		dc := &dns.Conn{Conn: conn}
+		query, err := dc.ReadMsg()
+		if err != nil {
+			return
+		}
+		reply := new(dns.Msg)
+		reply.SetReply(query)
+		reply.Answer = []dns.RR{&dns.SOA{
+			Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+			Ns:  "ns.example.com.", Mbox: "admin.example.com.", Serial: 1,
+		}}
+		if err := dc.WriteMsg(reply); err != nil {
+			return
+		}
+		close(started)
+		if trickle {
+			// Keep each read within the per-message timeout, but the whole
+			// transfer would take far longer than the scrape timeout.
+			ticker := time.NewTicker(50 * time.Millisecond)
+			defer ticker.Stop()
+			reply.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: "a.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+				A:   net.IPv4(127, 0, 0, 1),
+			}}
+			for range 30 {
+				select {
+				case <-t.Context().Done():
+					return
+				case <-ticker.C:
+				}
+				if err := dc.WriteMsg(reply); err != nil {
+					return
+				}
+			}
+			return
+		}
+		// Wait for the exporter to close the connection after cancellation.
+		_, _ = dc.ReadMsg()
+	}()
+	return ln.Addr().String(), started, closed
+}
+
+func TestZoneTransferContextCancellation(t *testing.T) {
+	addr, started, closed := runStalledZoneServer(t, false)
+	zone := Zone{Zone: "example.com", Server: addr}
+	e := zoneExporter(t, zone, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	type result struct {
+		sig signature
+		err error
+	}
+	results := make(chan result, 1)
+	go func() {
+		sig, err := e.transfer(ctx, zone, addr)
+		results <- result{sig, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("server did not receive transfer request")
+	}
+	cancel()
+
+	select {
+	case got := <-results:
+		if !errors.Is(got.err, context.Canceled) || got.sig != (signature{}) {
+			t.Fatalf("transfer returned %v, %v; want empty signature and context.Canceled", got.sig, got.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("transfer did not stop promptly after cancellation")
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("transfer connection was not closed")
+	}
+}
+
+func TestZoneTransferContextDeadline(t *testing.T) {
+	addr, _, closed := runStalledZoneServer(t, false)
+	zone := Zone{Zone: "example.com", Server: addr}
+	e := zoneExporter(t, zone, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got, err := e.transfer(ctx, zone, addr)
+	if !errors.Is(err, context.DeadlineExceeded) || got != (signature{}) {
+		t.Fatalf("transfer returned %v, %v; want empty signature and context.DeadlineExceeded", got, err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("transfer took %v, want less than a second", elapsed)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("transfer connection was not closed")
+	}
+}
+
+func TestZoneTransferAlreadyCanceled(t *testing.T) {
+	addr, started, _ := runStalledZoneServer(t, false)
+	zone := Zone{Zone: "example.com", Server: addr}
+	e := zoneExporter(t, zone, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	got, err := e.transfer(ctx, zone, zone.Server)
+	if !errors.Is(err, context.Canceled) || got != (signature{}) {
+		t.Fatalf("transfer returned %v, %v; want empty signature and context.Canceled", got, err)
+	}
+	select {
+	case <-started:
+		t.Fatal("already canceled transfer sent an AXFR request")
+	default:
+	}
+}
+
+// The scrape fails promptly and leaves expiry metrics absent for an incomplete
+// transfer, even when the DNS server has already sent the first envelope.
+func TestZoneTransferScrapeTimeout(t *testing.T) {
+	addr, _, closed := runStalledZoneServer(t, true)
+	zone := Zone{Zone: "example.com", Server: addr}
+	e := zoneExporter(t, zone, nil)
+	e.timeout = 150 * time.Millisecond
+	expected := `
+# HELP dnssec_zone_transfer_success Did the zone transfer from the configured server succeed
+# TYPE dnssec_zone_transfer_success gauge
+dnssec_zone_transfer_success{server="` + addr + `",zone="example.com"} 0
+`
+	start := time.Now()
+	if err := testutil.CollectAndCompare(e, strings.NewReader(expected)); err != nil {
+		t.Fatalf("unexpected metrics: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("scrape took %v, want less than a second", elapsed)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("transfer connection was not closed")
+	}
+}
+
+// cancelAfterEnvelopeContext cancels just after the first successful
+// cancellation check in readTransfer. This models cancellation while the
+// final, already received envelope is being processed, without sleeping or
+// depending on the scheduler.
+type cancelAfterEnvelopeContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (ctx cancelAfterEnvelopeContext) Err() error {
+	err := ctx.Context.Err()
+	ctx.cancel()
+	return err
+}
+
+func TestReadTransferCompletedBeforeCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	expiration := time.Unix(2000000000, 0)
+	envelopes := make(chan *dns.Envelope, 1)
+	envelopes <- &dns.Envelope{RR: []dns.RR{&dns.RRSIG{
+		Hdr:         dns.RR_Header{Name: "a.example.com.", Rrtype: dns.TypeRRSIG},
+		TypeCovered: dns.TypeA,
+		Expiration:  uint32(expiration.Unix()),
+	}}}
+	close(envelopes)
+
+	got, err := readTransfer(cancelAfterEnvelopeContext{Context: ctx, cancel: cancel}, envelopes)
+	want := signature{record: "a.example.com.", recordType: "A", expires: expiration}
+	if err != nil || got != want {
+		t.Fatalf("completed transfer returned %v, %v; want %v, nil", got, err, want)
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal("test context did not cancel")
+	}
 }
