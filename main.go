@@ -30,8 +30,14 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	conf := flag.String("config", "/etc/dnssec-checks", "Configuration file")
 	resolvers := flag.String("resolvers", "8.8.8.8:53,1.1.1.1:53", "Resolvers to use (comma separated)")
 	timeout := flag.Duration("timeout", 10*time.Second, "Timeout for network operations")
+	showVersion := flag.Bool("version", false, "Print the version, then stop")
 
 	flag.Parse()
+
+	if *showVersion {
+		_, err := fmt.Println(buildVersion())
+		return err
+	}
 
 	r, err := parseResolvers(*resolvers)
 	if err != nil {
@@ -65,7 +71,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	serveErr := make(chan error, 1)
 
 	go func() {
-		logger.Info("listening", "address", *addr, "records", len(exporter.Records), "chains", len(exporter.Chains), "resolvers", r)
+		logger.Info("listening", "version", buildVersion(), "address", *addr, "records", len(exporter.Records), "chains", len(exporter.Chains), "resolvers", r)
 		serveErr <- srv.ListenAndServe()
 	}()
 
