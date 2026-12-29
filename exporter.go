@@ -28,9 +28,10 @@ type Exporter struct {
 	// keys indexes Keys by name, so a zone can name the key it needs.
 	keys map[string]Key
 
-	resolvers []string
-	dnsClient *dns.Client
-	timeout   time.Duration
+	resolvers  []string
+	dnsClient  *dns.Client
+	timeout    time.Duration
+	queryLimit serverLimiter
 
 	logger *slog.Logger
 }
@@ -119,6 +120,12 @@ func (e *Exporter) collect(ctx context.Context, ch chan<- prometheus.Metric) {
 // exchange sends a query and returns the response. The library observes only the
 // deadline of a context, so a cancelled one closes the connection.
 func (e *Exporter) exchange(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
+	release, err := e.queryLimit.acquire(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	conn, err := e.dnsClient.DialContext(ctx, server)
 	if err != nil {
 		return nil, err

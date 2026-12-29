@@ -71,6 +71,12 @@ queries 0.5 seconds before it, so one resolver that does not answer does not cos
 you the metrics of the others. The queries also stop when the client closes the
 connection.
 
+The exporter opens at most 16 concurrent TCP connections to each configured
+server address, shared between record lookups, zone transfers and chain checks,
+even across overlapping scrapes. Other servers have their own limit, so a silent
+server does not block them. Checks waiting for a connection are also bounded by
+the scrape deadline.
+
 The exporter stops on `SIGINT` or `SIGTERM`. Scrapes that are in progress get up
 to 10 seconds to finish.
 
