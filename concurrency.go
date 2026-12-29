@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // maxConcurrentQueriesPerServer bounds the TCP connections to one configured
@@ -46,11 +47,23 @@ func (e *Exporter) initQueryLimits() {
 	e.queryLimits = limits
 }
 
+// queryContextErr also checks the deadline itself: socket deadlines may expire
+// and release a slot before the context timer sets Err and closes Done.
+func queryContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // acquireQuerySlot waits for a free place on the server until ctx ends. An
 // unconfigured address has no channel, so only cancellation can end the wait.
 // The returned function must be called when the entire query or transfer ends.
 func (e *Exporter) acquireQuerySlot(ctx context.Context, server string) (func(), error) {
-	if err := ctx.Err(); err != nil {
+	if err := queryContextErr(ctx); err != nil {
 		return nil, fmt.Errorf("%w: %w", errNoSlot, err)
 	}
 
@@ -61,7 +74,7 @@ func (e *Exporter) acquireQuerySlot(ctx context.Context, server string) (func(),
 	case slots <- struct{}{}:
 		// A place and cancellation can become ready at the same time. Do not
 		// start a connection for a scrape that has already ended.
-		if err := ctx.Err(); err != nil {
+		if err := queryContextErr(ctx); err != nil {
 			<-slots
 			return nil, fmt.Errorf("%w: %w", errNoSlot, err)
 		}

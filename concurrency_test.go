@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -487,4 +488,63 @@ func TestAlreadyCanceledQueryCannotTakeFreeSlot(t *testing.T) {
 		t.Errorf("already canceled query reached server: %d", q)
 	default:
 	}
+}
+
+// pendingDeadlineContext models a deadline that has elapsed while the
+// context's cancellation callback has not yet run.
+type pendingDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c pendingDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func TestExpiredDeadlineCannotTakeFreeSlot(t *testing.T) {
+	const server = "resolver.example:53"
+	e := NewDNSSECExporter(time.Second, []string{server}, nullLogger())
+	ctx := pendingDeadlineContext{Context: t.Context(), deadline: time.Now().Add(-time.Millisecond)}
+
+	release, err := e.acquireQuerySlot(ctx, server)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, errNoSlot) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired deadline returned %v, want no slot and deadline exceeded", err)
+	}
+}
+
+func TestExpiredDeadlineCannotTakeReleasedSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const server = "resolver.example:53"
+		e := NewDNSSECExporter(time.Second, []string{server}, nullLogger())
+		slots := e.queryLimits[server]
+		for range expectedServerLimit {
+			slots <- struct{}{}
+		}
+		ctx := pendingDeadlineContext{
+			Context:  t.Context(),
+			deadline: time.Now().Add(time.Second),
+		}
+		result := make(chan error, 1)
+		go func() {
+			release, err := e.acquireQuerySlot(ctx, server)
+			if release != nil {
+				release()
+			}
+			result <- err
+		}()
+		synctest.Wait()
+		// A socket can time out and free its slot before the context timer
+		// closes Done. Reject the deadline even if Done is not yet closed.
+		time.Sleep(time.Until(ctx.deadline))
+		<-slots
+		if err := <-result; !errors.Is(err, errNoSlot) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired waiter returned %v, want no slot and deadline exceeded", err)
+		}
+		if got := len(slots); got != expectedServerLimit-1 {
+			t.Fatalf("expired waiter leaked a slot: got %d", got)
+		}
+	})
 }
