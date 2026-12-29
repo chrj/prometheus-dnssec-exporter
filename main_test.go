@@ -68,6 +68,14 @@ key = "test-key"
 zone = "example.org"
 record = "@"
 type = "SOA"
+[[records]]
+zone = "example.org"
+record = "www"
+type = "A"
+[[chains]]
+zone = "example.org"
+parent_servers = ["127.0.0.1:1"]
+servers = ["127.0.0.1:1"]
 `)
 	invalidSyntax := configFile(t, "[[zones]\n")
 	invalidType := configFile(t, `[[records]]
@@ -102,6 +110,10 @@ key = "missing"
 			out, err := exporterCommand(ctx, "-check", "-config", tc.file, "-listen-address", listener.Addr().String(), "-resolvers", tc.resolvers).CombinedOutput()
 			if (err == nil) != tc.ok || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), "listening") || strings.Contains(string(out), "dGVzdA==") {
 				t.Fatalf("check result: error=%v, output=%s", err, out)
+			}
+			if tc.ok && (!strings.Contains(string(out), "path=") || !strings.Contains(string(out), tc.file) ||
+				!strings.Contains(string(out), "records=2 zones=1 chains=1")) {
+				t.Fatalf("successful check did not identify the checked configuration: %s", out)
 			}
 		})
 	}
@@ -151,6 +163,7 @@ server = "127.0.0.1:1"
 		if err != nil {
 			t.Fatal(err)
 		}
+		req.Header.Set(scrapeTimeoutHeader, "1")
 		resp, err := client.Do(req)
 		if err == nil {
 			body, err = io.ReadAll(resp.Body)
@@ -167,8 +180,8 @@ server = "127.0.0.1:1"
 		}
 	}
 	want := fmt.Sprintf("dnssec_exporter_build_info{version=%q} 1", buildVersion())
-	if !strings.Contains(string(body), want) {
-		t.Errorf("missing build info metric %s", want)
+	if strings.Count(string(body), "dnssec_exporter_build_info{") != 1 || !strings.Contains(string(body), want) {
+		t.Errorf("expected exactly one build info metric %s", want)
 	}
 	if !strings.Contains(string(body), "dnssec_zone_transfer_success{") {
 		t.Error("existing transfer metric is missing")

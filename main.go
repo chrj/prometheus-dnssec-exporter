@@ -50,7 +50,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 
 	if *check {
-		logger.Info("configuration is valid")
+		logger.Info("configuration is valid", "path", *conf, "records", len(exporter.Records), "zones", len(exporter.Zones), "chains", len(exporter.Chains))
 		return nil
 	}
 

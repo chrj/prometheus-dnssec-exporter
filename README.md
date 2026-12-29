@@ -48,7 +48,7 @@ GitHub CLI:
 
     Usage of prometheus-dnssec-exporter:
       -check
-        Check the configuration file, then stop
+        	Check the configuration file, then stop
       -config string
         	Configuration file (default "/etc/dnssec-checks")
       -listen-address string
