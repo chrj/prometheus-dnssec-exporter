@@ -51,7 +51,7 @@ func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (sign
 	}
 
 	if zone.Key != "" {
-		key := e.keys[dns.Fqdn(zone.Key)]
+		key := e.keys[dns.CanonicalName(zone.Key)]
 
 		tr.TsigSecret = map[string]string{key.Name: key.Secret}
 		msg.SetTsig(key.Name, key.Algorithm, tsigFudge, time.Now().Unix())

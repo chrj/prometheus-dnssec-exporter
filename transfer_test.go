@@ -226,6 +226,35 @@ func TestZoneTransferWithTSIG(t *testing.T) {
 
 }
 
+// The configured key name, algorithm and zone reference may all differ in
+// case from the canonical name used by the authoritative server.
+func TestZoneTransferWithMixedCaseTSIG(t *testing.T) {
+	const keySecret = "c2VjcmV0"
+	for _, tt := range []struct {
+		name, key, reference, algorithm string
+	}{
+		{"mixed case key matching server", "TestKey.", "TestKey.", "hmac-sha256"},
+		{"mixed case reference", "TestKey.", "TESTKEY", "hmac-sha256"},
+		{"mixed case algorithm and reference", "TestKey.", "TESTKEY", "HMAC-SHA256"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr, cancel := runZoneServer(t, zoneOpts{
+				expirations: []time.Time{time.Unix(2000000000, 0)},
+				tsigSecret:  map[string]string{"testkey.": keySecret},
+			})
+			defer cancel()
+
+			e := zoneExporter(t,
+				Zone{Zone: "example.com", Server: addr, Key: tt.reference},
+				[]Key{{Name: tt.key, Algorithm: tt.algorithm, Secret: keySecret}},
+			)
+			if got := testutil.ToFloat64(collectOne(t, e, "dnssec_zone_transfer_success")); got != 1 {
+				t.Fatalf("transfer_success = %v, want 1", got)
+			}
+		})
+	}
+}
+
 // A transfer signed with the wrong secret must fail, and must not report a
 // signature that the exporter never authenticated.
 func TestZoneTransferWrongTSIGSecret(t *testing.T) {

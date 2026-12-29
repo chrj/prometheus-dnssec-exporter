@@ -124,7 +124,7 @@ func (e *Exporter) validateChains() error {
 			}
 		}
 
-		name := dns.Fqdn(chain.Zone)
+		name := dns.CanonicalName(chain.Zone)
 		if seen[name] {
 			return fmt.Errorf("chain %s is configured more than once, remove the duplicate", chain.Zone)
 		}
