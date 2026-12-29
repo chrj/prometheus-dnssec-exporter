@@ -124,14 +124,14 @@ func (e *Exporter) collectRecord(ctx context.Context, ch chan<- prometheus.Metri
 		resolver, rec.Zone, rec.Record, rec.Type,
 	)
 
-	// Without an RRSIG there is nothing to measure, so leave both signature
-	// metrics absent rather than reporting a value derived from the zero time.
+	// Without a relevant expiration there is nothing to measure, so leave
+	// both signature metrics absent instead of using the zero time.
 	if expires.IsZero() {
 		return
 	}
 
 	// Authoritative servers serve RRSIGs but never set the AD bit, because they
-	// do not validate. Report the expiry whenever the response carried an RRSIG
+	// do not validate. Report the relevant expiry independently of validation
 	// so those servers can be monitored too.
 	ch <- prometheus.MustNewConstMetric(
 		e.expiry, prometheus.GaugeValue, float64(expires.Unix()),

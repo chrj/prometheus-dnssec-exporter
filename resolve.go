@@ -26,24 +26,180 @@ func (e *Exporter) resolve(ctx context.Context, rec Record, resolver string) (re
 		return
 	}
 
-	resolves = response.AuthenticatedData &&
-		!response.CheckingDisabled &&
-		response.Rcode == dns.RcodeSuccess
-
-	// If multiple RRSIGs cover our record, return the one that expires earliest.
-	for _, rr := range response.Answer {
-		rrsig, ok := rr.(*dns.RRSIG)
-		if !ok {
-			continue
-		}
-
-		sigexp := time.Unix(int64(rrsig.Expiration), 0)
-		if expires.IsZero() || sigexp.Before(expires) {
-			expires = sigexp
-		}
+	if response.Rcode != dns.RcodeSuccess {
+		return false, time.Time{}
 	}
 
-	return
+	found, expires := answerRecords(response.Answer, name, msg.Question[0].Qtype)
+	resolves = found && response.AuthenticatedData && !response.CheckingDisabled
+	return resolves, expires
+}
+
+// answerKey identifies an RRset by its canonical owner and type, not by the
+// position of the record or signature in the answer section.
+type answerKey struct {
+	name  string
+	qtype uint16
+}
+
+type answerIndex struct {
+	records map[answerKey][]dns.RR
+	expiry  map[answerKey]time.Time
+}
+
+func indexAnswer(answer []dns.RR) answerIndex {
+	idx := answerIndex{
+		records: make(map[answerKey][]dns.RR),
+		expiry:  make(map[answerKey]time.Time),
+	}
+	for _, rr := range answer {
+		hdr := rr.Header()
+		if hdr.Class != dns.ClassINET {
+			continue
+		}
+		name := dns.CanonicalName(hdr.Name)
+		key := answerKey{name, hdr.Rrtype}
+		idx.records[key] = append(idx.records[key], rr)
+
+		if sig, ok := rr.(*dns.RRSIG); ok {
+			covered := answerKey{name, sig.TypeCovered}
+			idx.expiry[covered] = earlierExpiry(idx.expiry[covered], time.Unix(int64(sig.Expiration), 0))
+		}
+	}
+	return idx
+}
+
+func earlierExpiry(current, next time.Time) time.Time {
+	if !next.IsZero() && (current.IsZero() || next.Before(current)) {
+		return next
+	}
+	return current
+}
+
+// answerRecords follows only the relevant CNAME chain to the requested RRset.
+// The original name must be signed before we can report an expiration; a
+// signature on a later target of an unsigned original alias is not enough.
+// Once the original is signed, the earliest signature of the relevant chain
+// (including its terminal RRset) is useful even if later links are unsigned.
+func answerRecords(answer []dns.RR, name string, qtype uint16) (bool, time.Time) {
+	idx := indexAnswer(answer)
+	name = dns.CanonicalName(name)
+	seen := make(map[string]bool)
+	var earliest time.Time
+	var signedOriginal bool
+
+	for !seen[name] {
+		seen[name] = true
+		first := len(seen) == 1
+		key := answerKey{name, qtype}
+
+		// ANY does not have an RRset of its own. Require a data RRset at
+		// the requested owner, not a standalone RRSIG or an unrelated name.
+		if qtype == dns.TypeANY {
+			return idx.anyRecord(name)
+		}
+
+		if idx.hasRecord(key) {
+			expiry := idx.recordExpiry(key)
+			if first {
+				signedOriginal = !expiry.IsZero()
+			}
+			if !signedOriginal {
+				return true, time.Time{}
+			}
+			return true, earlierExpiry(earliest, expiry)
+		}
+
+		// A CNAME query asks for the alias itself, so it stops at its
+		// own owner as above. Other queries can follow the alias target.
+		alias := answerKey{name, dns.TypeCNAME}
+		target, ok := cnameTarget(idx.records[alias])
+		if !ok {
+			break
+		}
+
+		expiry := idx.recordExpiry(alias)
+		if first {
+			signedOriginal = !expiry.IsZero()
+		}
+		earliest = earlierExpiry(earliest, expiry)
+		name = target
+	}
+
+	// Missing terminal data, contradictory aliases or an alias loop cannot
+	// answer the requested type, even if the response claims to be secure.
+	return false, time.Time{}
+}
+
+func (idx answerIndex) anyRecord(name string) (bool, time.Time) {
+	var found bool
+	var earliest time.Time
+	for key := range idx.records {
+		if key.name != name || key.qtype == dns.TypeRRSIG || !idx.hasRecord(key) {
+			continue
+		}
+		found = true
+		earliest = earlierExpiry(earliest, idx.recordExpiry(key))
+	}
+	return found, earliest
+}
+
+func (idx answerIndex) hasRecord(key answerKey) bool {
+	if key.qtype == dns.TypeCNAME {
+		_, ok := cnameTarget(idx.records[key])
+		return ok
+	}
+	return len(idx.records[key]) > 0
+}
+
+func cnameTarget(records []dns.RR) (string, bool) {
+	var target string
+	for _, rr := range records {
+		cname := rr.(*dns.CNAME)
+		next := dns.CanonicalName(cname.Target)
+		if target != "" && next != target {
+			return "", false
+		}
+		target = next
+	}
+	return target, target != ""
+}
+
+func (idx answerIndex) recordExpiry(key answerKey) time.Time {
+	expires := idx.expiry[key]
+	if key.qtype != dns.TypeCNAME || !expires.IsZero() {
+		return expires
+	}
+
+	// A CNAME synthesized from a DNAME is not signed itself. Accept the
+	// signature of the closest enclosing DNAME only if its substitution
+	// actually produces this CNAME's target.
+	target, ok := cnameTarget(idx.records[key])
+	if !ok {
+		return time.Time{}
+	}
+	for _, offset := range dns.Split(key.name) {
+		if offset == 0 {
+			continue
+		}
+		ancestor := answerKey{key.name[offset:], dns.TypeDNAME}
+		records := idx.records[ancestor]
+		if len(records) == 0 {
+			continue
+		}
+		for _, rr := range records {
+			dest := dns.CanonicalName(rr.(*dns.DNAME).Target)
+			synthesized := key.name[:offset]
+			if dest != "." {
+				synthesized += dest
+			}
+			if synthesized != target {
+				return time.Time{}
+			}
+		}
+		return idx.expiry[ancestor]
+	}
+	return time.Time{}
 }
 
 func hostname(zone, record string) string {
