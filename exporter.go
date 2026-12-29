@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -28,10 +29,12 @@ type Exporter struct {
 	// keys indexes Keys by name, so a zone can name the key it needs.
 	keys map[string]Key
 
-	resolvers  []string
-	dnsClient  *dns.Client
-	timeout    time.Duration
-	queryLimit serverLimiter
+	resolvers []string
+	dnsClient *dns.Client
+	timeout   time.Duration
+	// queryLimits holds one channel per configured server and is read-only
+	// after startup validation.
+	queryLimits map[string]chan struct{}
 
 	logger *slog.Logger
 }
@@ -39,7 +42,7 @@ type Exporter struct {
 var _ prometheus.Collector = (*Exporter)(nil)
 
 func NewDNSSECExporter(timeout time.Duration, resolvers []string, logger *slog.Logger) *Exporter {
-	return &Exporter{
+	e := &Exporter{
 		daysLeft: prometheus.NewDesc(
 			"dnssec_zone_record_days_left",
 			"Number of days the signature will be valid",
@@ -73,6 +76,8 @@ func NewDNSSECExporter(timeout time.Duration, resolvers []string, logger *slog.L
 		timeout:   timeout,
 		logger:    logger,
 	}
+	e.initQueryLimits()
+	return e
 }
 
 func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
@@ -117,15 +122,20 @@ func (e *Exporter) collect(ctx context.Context, ch chan<- prometheus.Metric) {
 	wg.Wait()
 }
 
-// exchange sends a query and returns the response. The library observes only the
-// deadline of a context, so a cancelled one closes the connection.
+// exchange acquires a connection slot, sends a query, and returns the response.
 func (e *Exporter) exchange(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
-	release, err := e.queryLimit.acquire(ctx, server)
+	release, err := e.acquireQuerySlot(ctx, server)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	return e.exchangeWithSlot(ctx, msg, server)
+}
 
+// exchangeWithSlot sends a query for a caller that already holds a slot. The
+// library observes only the deadline of a context, so cancellation closes the
+// connection.
+func (e *Exporter) exchangeWithSlot(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
 	conn, err := e.dnsClient.DialContext(ctx, server)
 	if err != nil {
 		return nil, err
@@ -144,8 +154,24 @@ func (e *Exporter) exchange(ctx context.Context, msg *dns.Msg, server string) (*
 	return response, err
 }
 
-func (e *Exporter) collectRecord(ctx context.Context, ch chan<- prometheus.Metric, rec Record, resolver string) {
+// resolveWithSlot distinguishes slot acquisition failure from a record query
+// that actually ran. The slot is released before reporting metrics.
+func (e *Exporter) resolveWithSlot(ctx context.Context, rec Record, resolver string) (bool, time.Time, error) {
+	release, err := e.acquireQuerySlot(ctx, resolver)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	defer release()
 	resolves, expires := e.resolve(ctx, rec, resolver)
+	return resolves, expires, nil
+}
+
+func (e *Exporter) collectRecord(ctx context.Context, ch chan<- prometheus.Metric, rec Record, resolver string) {
+	resolves, expires, err := e.resolveWithSlot(ctx, rec, resolver)
+	if errors.Is(err, errNoSlot) {
+		e.logger.Warn("record not checked, no free connection slot", "record", rec, "resolver", resolver)
+		return
+	}
 
 	var resolvesValue float64
 	if resolves {
@@ -189,6 +215,10 @@ func (e *Exporter) collectZone(ctx context.Context, ch chan<- prometheus.Metric,
 	}
 
 	earliest, err := e.transfer(ctx, zone, server)
+	if errors.Is(err, errNoSlot) {
+		e.logger.Warn("zone not checked, no free connection slot", "zone", zone.Zone, "server", server)
+		return
+	}
 
 	var success float64
 	if err == nil {

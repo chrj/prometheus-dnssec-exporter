@@ -75,7 +75,12 @@ The exporter opens at most 16 concurrent TCP connections to each configured
 server address, shared between record lookups, zone transfers and chain checks,
 even across overlapping scrapes. Other servers have their own limit, so a silent
 server does not block them. Checks waiting for a connection are also bounded by
-the scrape deadline.
+the scrape deadline. If a record, zone transfer or chain check cannot obtain
+a connection slot before the deadline, the exporter logs a warning and omits
+the affected `dnssec_zone_record_resolves`, `dnssec_zone_transfer_success` or
+`dnssec_chain_query_success` series, along with the other metrics that depend
+on that check. A query or transfer that obtained a slot and failed still reports
+0 in its success metric.
 
 The exporter stops on `SIGINT` or `SIGTERM`. Scrapes that are in progress get up
 to 10 seconds to finish.

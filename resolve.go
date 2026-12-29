@@ -7,6 +7,7 @@ import (
 	"github.com/miekg/dns"
 )
 
+// resolve checks the record for a caller that already holds a connection slot.
 func (e *Exporter) resolve(ctx context.Context, rec Record, resolver string) (resolves bool, expires time.Time) {
 	name := hostname(rec.Zone, rec.Record)
 
@@ -14,7 +15,7 @@ func (e *Exporter) resolve(ctx context.Context, rec Record, resolver string) (re
 	msg.SetQuestion(name, dns.StringToType[rec.Type])
 	msg.SetEdns0(4096, true)
 
-	response, err := e.exchange(ctx, msg, resolver)
+	response, err := e.exchangeWithSlot(ctx, msg, resolver)
 	if err != nil {
 		e.logger.Error("resolving record failed",
 			"name", name,

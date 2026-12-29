@@ -62,7 +62,8 @@ func (k Key) String() string {
 }
 
 // Validate reports configuration problems that would otherwise show up as
-// missing or duplicated metrics at scrape time.
+// missing or duplicated metrics at scrape time. It must run before scrapes
+// start, as it prepares the key and connection-slot indexes.
 func (e *Exporter) Validate() error {
 	if e.timeout <= 0 {
 		return errors.New("timeout must be greater than zero: pass a positive duration to -timeout")
@@ -110,6 +111,7 @@ func (e *Exporter) Validate() error {
 		seen[rec] = true
 	}
 
+	e.initQueryLimits()
 	return nil
 }
 

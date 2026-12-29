@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -115,15 +120,17 @@ func transferZone(ctx context.Context, e *Exporter, server string) error {
 	return err
 }
 
-func awaitQueryErrors(t *testing.T, results <-chan error, n int, want error) {
+func awaitQueryErrors(t *testing.T, results <-chan error, n int, want ...error) {
 	t.Helper()
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
 	for range n {
 		select {
 		case err := <-results:
-			if !errors.Is(err, want) {
-				t.Errorf("query returned %v, want %v", err, want)
+			for _, cause := range want {
+				if !errors.Is(err, cause) {
+					t.Errorf("query returned %v, want %v", err, cause)
+				}
 			}
 		case <-deadline.C:
 			t.Fatal("query did not return")
@@ -174,7 +181,7 @@ func TestQueryLimitIncludesTransfersAndChain(t *testing.T) {
 		t.Fatalf("a different server was blocked: %v", err)
 	}
 	awaitQuestions(t, answered, 1)
-	awaitQueryErrors(t, queued, 3, context.DeadlineExceeded)
+	awaitQueryErrors(t, queued, 3, errNoSlot, context.DeadlineExceeded)
 	select {
 	case q := <-observed:
 		t.Errorf("queued DNS question type %d reached a saturated server", q)
@@ -232,6 +239,9 @@ func TestConcurrentScrapesLimitQueriesPerServer(t *testing.T) {
 
 	// Give the answering resolver until the same scrape deadline to finish,
 	// rather than canceling as soon as its server receives the last query.
+	// Only admitted silent-server queries can report a failure; waiting ones
+	// never ran, so their metrics must be absent.
+	var silentFailures int
 	for range 2 {
 		select {
 		case response := <-done:
@@ -239,11 +249,16 @@ func TestConcurrentScrapesLimitQueriesPerServer(t *testing.T) {
 				t.Fatalf("scrape status %d: %s", response.Code, response.Body.String())
 			}
 			body := response.Body.String()
-			for _, test := range []struct{ server, value string }{{good, "1"}, {silent, "0"}} {
-				for i := range records {
-					want := fmt.Sprintf("dnssec_zone_record_resolves{record=\"record%d\",resolver=\"%s\",type=\"SOA\",zone=\"example.org\"} %s\n", i, test.server, test.value)
-					if !strings.Contains(body, want) {
-						t.Errorf("missing %s", want)
+			for i := range records {
+				want := fmt.Sprintf("dnssec_zone_record_resolves{record=\"record%d\",resolver=\"%s\",type=\"SOA\",zone=\"example.org\"} 1\n", i, good)
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %s", want)
+				}
+				prefix := fmt.Sprintf("dnssec_zone_record_resolves{record=\"record%d\",resolver=\"%s\",type=\"SOA\",zone=\"example.org\"} ", i, silent)
+				if strings.Contains(body, prefix) {
+					silentFailures++
+					if !strings.Contains(body, prefix+"0\n") {
+						t.Errorf("admitted silent query should report failure: %s", prefix)
 					}
 				}
 			}
@@ -251,9 +266,225 @@ func TestConcurrentScrapesLimitQueriesPerServer(t *testing.T) {
 			t.Fatal("scrape failed to stop after its deadline")
 		}
 	}
+	if silentFailures != expectedServerLimit {
+		t.Errorf("reported %d silent failures across scrapes, want %d admitted queries only", silentFailures, expectedServerLimit)
+	}
 	select {
 	case q := <-observed:
 		t.Errorf("canceled scrape opened an extra connection for DNS question %d", q)
+	default:
+	}
+}
+
+// Every check type must distinguish a saturated server from one that is
+// actually queried and fails. Exercise the real HTTP metrics handler.
+func TestScrapeOmitsChecksWithoutConnectionSlots(t *testing.T) {
+	silent, observed, _ := observedServer(t, true)
+	good, _, _ := observedServer(t, false)
+	failed, stopFailed := runServer(t, opts{rcode: dns.RcodeServerFailure, noedns0support: true})
+	t.Cleanup(stopFailed)
+	bad := failed[0]
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	e := NewDNSSECExporter(5*time.Second, []string{silent, good, bad}, logger)
+	e.Records = []Record{soaRecord()}
+	e.Zones = []Zone{
+		{Zone: "silent.example.org", Server: silent},
+		{Zone: "good.example.org", Server: good},
+		{Zone: "bad.example.org", Server: bad},
+	}
+	e.Chains = []Chain{{Zone: "example.org", ParentServers: []string{silent, good, bad}, Servers: []string{silent, good, bad}}}
+	if err := e.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Occupy every connection slot before the scrape starts. These actual
+	// DNS connections stay open until after its independent deadline.
+	holding, cancelHolding := context.WithCancel(t.Context())
+	defer cancelHolding()
+	active := make(chan error, expectedServerLimit)
+	for range expectedServerLimit {
+		go func() { active <- exchangeSOA(holding, e, silent) }()
+	}
+	awaitQuestions(t, observed, expectedServerLimit)
+
+	handler := metricsHandler(e, prometheus.NewRegistry(), logger)
+	response := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+	req.Header.Set(scrapeTimeoutHeader, "0.5")
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("scrape status %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, want := range []string{
+		`dnssec_zone_record_resolves{record="@",resolver="` + good + `",type="SOA",zone="example.org"} 1`,
+		`dnssec_zone_record_resolves{record="@",resolver="` + bad + `",type="SOA",zone="example.org"} 0`,
+		`dnssec_zone_transfer_success{server="` + good + `",zone="good.example.org"} 1`,
+		`dnssec_zone_transfer_success{server="` + bad + `",zone="bad.example.org"} 0`,
+		`dnssec_chain_query_success{role="parent",server="` + good + `",zone="example.org"} 1`,
+		`dnssec_chain_query_success{role="parent",server="` + bad + `",zone="example.org"} 0`,
+		`dnssec_chain_query_success{role="zone",server="` + good + `",zone="example.org"} 1`,
+		`dnssec_chain_query_success{role="zone",server="` + bad + `",zone="example.org"} 0`,
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("missing %s", want)
+		}
+	}
+	// All metric series carrying the saturated server's address, including
+	// the three success metric families and any signature metrics, must be absent.
+	if strings.Contains(body, `="`+silent+`"`) || strings.Contains(body, `zone="silent.example.org"`) {
+		t.Errorf("unexecuted checks emitted metrics:\n%s", body)
+	}
+	if got := strings.Count(logs.String(), "level=WARN"); got != 4 {
+		t.Errorf("skipped record, transfer and both chain checks should warn, got %d warnings:\n%s", got, logs.String())
+	}
+	select {
+	case q := <-observed:
+		t.Errorf("queued check reached saturated server: %d", q)
+	default:
+	}
+	cancelHolding()
+	awaitQueryErrors(t, active, expectedServerLimit, context.Canceled)
+}
+
+func TestUnconfiguredServerDoesNotAcquireConnectionSlot(t *testing.T) {
+	known, _, _ := observedServer(t, false)
+	unknown, observed, _ := observedServer(t, false)
+	e := NewDNSSECExporter(time.Second, []string{known}, nullLogger())
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	if err := exchangeSOA(ctx, e, unknown); !errors.Is(err, errNoSlot) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("unconfigured server returned %v, want no slot and context deadline", err)
+	}
+	if len(e.queryLimits) != 1 || e.queryLimits[unknown] != nil {
+		t.Errorf("unconfigured query modified the connection-slot map: %v", e.queryLimits)
+	}
+	select {
+	case q := <-observed:
+		t.Errorf("unconfigured server received DNS question %d", q)
+	default:
+	}
+}
+
+// A zone check needs both DNSKEY and SOA. A result from one admitted query
+// cannot turn a skipped second query into a false failure for the whole check.
+func TestChainOmitsPartiallyAdmittedZoneCheck(t *testing.T) {
+	silent, observed, _ := observedServer(t, true)
+	good, _, _ := observedServer(t, false)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	e := NewDNSSECExporter(5*time.Second, []string{silent, good}, logger)
+	e.Chains = []Chain{{Zone: "example.org", ParentServers: []string{good}, Servers: []string{silent}}}
+	if err := e.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	holding, cancelHolding := context.WithCancel(t.Context())
+	defer cancelHolding()
+	active := make(chan error, expectedServerLimit-1)
+	for range expectedServerLimit - 1 {
+		go func() { active <- exchangeSOA(holding, e, silent) }()
+	}
+	awaitQuestions(t, observed, expectedServerLimit-1)
+
+	response := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+	req.Header.Set(scrapeTimeoutHeader, "0.5")
+	metricsHandler(e, prometheus.NewRegistry(), logger).ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("scrape status %d: %s", response.Code, response.Body.String())
+	}
+	qtype := awaitQuestions(t, observed, 1)[0]
+	if qtype != dns.TypeDNSKEY && qtype != dns.TypeSOA {
+		t.Errorf("expected one admitted chain query, got %d", qtype)
+	}
+	select {
+	case q := <-observed:
+		t.Errorf("second zone check query reached saturated server: %d", q)
+	default:
+	}
+	body := response.Body.String()
+	if strings.Contains(body, `="`+silent+`"`) || !strings.Contains(body, `dnssec_chain_query_success{role="parent",server="`+good+`",zone="example.org"} 1`) {
+		t.Errorf("partially admitted zone check should be absent but parent present:\n%s", body)
+	}
+	if got := strings.Count(logs.String(), "level=WARN"); got != 1 {
+		t.Errorf("partial zone check should warn once, got %d warnings:\n%s", got, logs.String())
+	}
+	cancelHolding()
+	awaitQueryErrors(t, active, expectedServerLimit-1, context.Canceled)
+}
+
+func TestQuerySlotsConfiguredBeforeScrapes(t *testing.T) {
+	const data = `
+[[records]]
+  zone = "example.org"
+  record = "@"
+  type = "SOA"
+[[zones]]
+  zone = "default.example.org"
+[[zones]]
+  zone = "explicit.example.org"
+  server = "127.0.0.1:55"
+[[chains]]
+  zone = "example.org"
+  parent_servers = ["127.0.0.1:53", "127.0.0.1:56"]
+  servers = ["127.0.0.1:55", "127.0.0.1:57"]
+`
+	path := filepath.Join(t.TempDir(), "dnssec-checks")
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e, err := loadExporter(path, time.Second, []string{"127.0.0.1:53", "127.0.0.1:54"}, nullLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Includes both resolvers, explicit zone server and both chain lists,
+	// without duplicate channels or an empty address for the default zone.
+	if len(e.queryLimits) != 5 {
+		t.Fatalf("expected five unique configured servers, got %v", e.queryLimits)
+	}
+	for port := 53; port <= 57; port++ {
+		server := fmt.Sprintf("127.0.0.1:%d", port)
+		if slots := e.queryLimits[server]; cap(slots) != expectedServerLimit || len(slots) != 0 {
+			t.Errorf("server %s: capacity=%d length=%d, want %d unused slots", server, cap(slots), len(slots), expectedServerLimit)
+		}
+	}
+	// Invalid edits before startup must not add a channel or replace the
+	// prepared channels. Validation is not a scrape-time operation.
+	before := maps.Clone(e.queryLimits)
+	e.Zones = append(e.Zones, Zone{Zone: "invalid.example.org", Server: "127.0.0.1:58"})
+	e.Records = append(e.Records, Record{Zone: "example.org", Record: "@", Type: "INVALID"})
+	if err := e.Validate(); err == nil {
+		t.Fatal("invalid configuration was accepted")
+	}
+	if len(e.queryLimits) != len(before) || e.queryLimits["127.0.0.1:58"] != nil {
+		t.Errorf("failed validation changed the query slots: %v", e.queryLimits)
+	}
+	for server, slots := range before {
+		if e.queryLimits[server] != slots {
+			t.Errorf("failed validation replaced channel for %s", server)
+		}
+	}
+}
+
+func TestAlreadyCanceledQueryCannotTakeFreeSlot(t *testing.T) {
+	server, observed, _ := observedServer(t, false)
+	e := NewDNSSECExporter(time.Second, []string{server}, nullLogger())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range expectedServerLimit * 2 {
+		if err := exchangeSOA(ctx, e, server); !errors.Is(err, errNoSlot) || !errors.Is(err, context.Canceled) {
+			t.Errorf("canceled query returned %v, want no slot and cancellation", err)
+		}
+	}
+	if got := len(e.queryLimits[server]); got != 0 {
+		t.Errorf("canceled query occupied %d slots", got)
+	}
+	select {
+	case q := <-observed:
+		t.Errorf("already canceled query reached server: %d", q)
 	default:
 	}
 }
