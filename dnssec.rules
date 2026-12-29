@@ -5,21 +5,21 @@ groups:
   # `for` window would page on a single failed scrape. Keep the window long
   # enough to ride out a temporary resolver or network failure.
   - alert: DNSSECSignatureExpiration
-    expr: dnssec_zone_record_days_left < 10
+    expr: (dnssec_zone_record_earliest_rrsig_expiry - time()) / 86400 < 10
     for: 15m
     labels:
       urgency: immediate
     annotations:
-      description: The DNSSEC signature for the {{$labels.record}} in {{$labels.zone}} type {{$labels.type}}) expires in {{$value}} day(s)
-      title: The DNSSEC signature for the {{$labels.record}} in {{$labels.zone}} is expiring
+      description: The DNSSEC signature for {{$labels.record}} (type {{$labels.type}}) in {{$labels.zone}} on {{$labels.resolver}} has {{ printf "%.2f" $value }} day(s) remaining.
+      title: The DNSSEC signature for {{$labels.record}} in {{$labels.zone}} is expiring or expired
   - alert: DNSSECSignatureInvalid
     expr: dnssec_zone_record_resolves == 0
     for: 15m
     labels:
       urgency: immediate
     annotations:
-      description: The DNSSEC signature for the {{$labels.record}} in {{$labels.zone}} type {{$labels.type}}) on resolver {{$labels.resolver}} is invalid
-      title: The DNSSEC signature for the {{$labels.record}} in {{$labels.zone}}  on resolver {{$labels.resolver}} is invalid
+      description: The DNSSEC record {{$labels.record}} (type {{$labels.type}}) in {{$labels.zone}} did not resolve or validate on resolver {{$labels.resolver}}.
+      title: The DNSSEC record {{$labels.record}} in {{$labels.zone}} failed its check on resolver {{$labels.resolver}}
   - alert: DNSSECZoneTransferFailed
     expr: dnssec_zone_transfer_success == 0
     for: 15m
@@ -28,19 +28,37 @@ groups:
     annotations:
       description: The exporter could not transfer the zone {{$labels.zone}} from {{$labels.server}}. The signatures in this zone are not checked while the transfer fails.
       title: The zone transfer for {{$labels.zone}} is failing
-  # A record that stops being reported entirely is not covered by the alerts
-  # above, because they cannot match an absent series.
+  # Alert when no check metrics are present across the exporter targets. Any
+  # of the three check types is sufficient, including configurations that
+  # use only zone transfers or only chain checks.
   - alert: DNSSECRecordMissing
-    expr: absent(dnssec_zone_record_resolves)
+    expr: absent(dnssec_zone_record_resolves) and absent(dnssec_zone_transfer_success) and absent(dnssec_chain_query_success)
     for: 15m
     labels:
       urgency: warning
     annotations:
-      description: The DNSSEC exporter reported no records for 15 minutes. Check that the exporter runs and that its configuration file lists the expected records.
-      title: The DNSSEC exporter is not reporting any records
+      description: The DNSSEC exporter reported no check metrics across all targets for 15 minutes. Check the exporters and their configuration files.
+      title: The DNSSEC exporter is not reporting any checks
+  # Match the scrape job in the README's sample Prometheus configuration.
+  - alert: DNSSECExporterDown
+    expr: up{job="dnssec"} == 0
+    for: 15m
+    labels:
+      urgency: immediate
+    annotations:
+      description: Prometheus could not scrape the DNSSEC exporter {{$labels.instance}} (job {{$labels.job}}) for 15 minutes.
+      title: The DNSSEC exporter {{$labels.instance}} is down
   # The [[chains]] checks. A DS that matches no key on a server breaks
   # validation for every client that asks that server, even while resolvers
   # with a cached key still validate.
+  - alert: DNSSECChainSignatureExpiration
+    expr: (dnssec_chain_earliest_rrsig_expiry - time()) / 86400 < 10
+    for: 15m
+    labels:
+      urgency: immediate
+    annotations:
+      description: The earliest DNSKEY or SOA signature for {{$labels.zone}} on {{$labels.server}} has {{ printf "%.2f" $value }} day(s) remaining.
+      title: A DNSSEC chain signature for {{$labels.zone}} is expiring or expired on {{$labels.server}}
   - alert: DNSSECChainBroken
     expr: dnssec_chain_ds_match == 0
     for: 15m
