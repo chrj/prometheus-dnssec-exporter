@@ -124,7 +124,7 @@ func (e *Exporter) validateChains() error {
 			}
 		}
 
-		name := dns.Fqdn(chain.Zone)
+		name := dns.CanonicalName(chain.Zone)
 		if seen[name] {
 			return fmt.Errorf("chain %s is configured more than once, remove the duplicate", chain.Zone)
 		}
@@ -143,7 +143,7 @@ func (e *Exporter) queryAuthoritative(ctx context.Context, server, name string, 
 	msg.RecursionDesired = false
 	msg.SetEdns0(4096, true)
 
-	response, _, err := e.dnsClient.ExchangeContext(ctx, msg, server)
+	response, err := e.exchange(ctx, msg, server)
 	if err != nil {
 		return nil, nil, err
 	}

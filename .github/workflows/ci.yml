@@ -20,6 +20,22 @@ jobs:
           go-version-file: go.mod
       - run: go test -race ./...
 
+  rules:
+    name: Alert rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check and test Prometheus rules
+        run: |
+          version=3.17.0
+          archive="$RUNNER_TEMP/prometheus-$version.linux-amd64.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "https://github.com/prometheus/prometheus/releases/download/v$version/prometheus-$version.linux-amd64.tar.gz"
+          printf '%s  %s\n' '9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427' "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 "prometheus-$version.linux-amd64/promtool"
+          "$RUNNER_TEMP/promtool" --version
+          "$RUNNER_TEMP/promtool" check rules dnssec.rules
+          "$RUNNER_TEMP/promtool" test rules dnssec.rules.test.yml
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

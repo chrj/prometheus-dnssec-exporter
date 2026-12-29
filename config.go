@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -62,6 +64,10 @@ func (k Key) String() string {
 // Validate reports configuration problems that would otherwise show up as
 // missing or duplicated metrics at scrape time.
 func (e *Exporter) Validate() error {
+	if e.timeout <= 0 {
+		return errors.New("timeout must be greater than zero: pass a positive duration to -timeout")
+	}
+
 	if len(e.Records) == 0 && len(e.Zones) == 0 && len(e.Chains) == 0 {
 		return errors.New("nothing configured to check: add at least one [[records]], [[zones]] or [[chains]] section")
 	}
@@ -89,6 +95,10 @@ func (e *Exporter) Validate() error {
 			return fmt.Errorf("zone %q: record is required, use \"@\" for the zone apex", rec.Zone)
 		}
 
+		if !validRecordName(rec) {
+			return fmt.Errorf("record %q in zone %q is not a valid relative name: write the record relative to the zone, or use \"@\" for its apex", rec.Record, rec.Zone)
+		}
+
 		if _, ok := dns.StringToType[rec.Type]; !ok {
 			return fmt.Errorf("record %s in zone %s: unknown type %q, use a DNS type such as SOA, A or MX", rec.Record, rec.Zone, rec.Type)
 		}
@@ -101,6 +111,18 @@ func (e *Exporter) Validate() error {
 	}
 
 	return nil
+}
+
+// validRecordName checks both the relative name and the final name used in
+// DNS queries. The complete wire name cannot exceed 255 bytes (RFC 1035).
+func validRecordName(rec Record) bool {
+	if _, ok := dns.IsDomainName(rec.Record); !ok || dns.IsFqdn(rec.Record) {
+		return false
+	}
+
+	var wire [255]byte
+	_, err := dns.PackDomainName(hostname(rec.Zone, rec.Record), wire[:], 0, nil, false)
+	return err == nil
 }
 
 // validateKeys checks the [[keys]] table and indexes it by key name.
@@ -116,10 +138,14 @@ func (e *Exporter) validateKeys() error {
 			return fmt.Errorf("key %s has no secret: give it the base64 secret from tsig-keygen", key.Name)
 		}
 
-		// miekg/dns matches the key name and algorithm in canonical form, so a
-		// name written without the trailing dot never matches the answer.
-		name := dns.Fqdn(key.Name)
-		algorithm := dns.Fqdn(key.Algorithm)
+		if decoded, err := base64.StdEncoding.DecodeString(key.Secret); err != nil || len(decoded) == 0 {
+			return fmt.Errorf("key %s: secret must be valid base64 from tsig-keygen", key.Name)
+		}
+
+		// miekg/dns matches key names and algorithms in canonical form:
+		// lowercase with a trailing dot.
+		name := dns.CanonicalName(key.Name)
+		algorithm := dns.CanonicalName(key.Algorithm)
 
 		if !tsigAlgorithms[algorithm] {
 			return fmt.Errorf("key %s has unknown algorithm %q, use one of %s",
@@ -146,7 +172,7 @@ func (e *Exporter) validateZones() error {
 		}
 
 		if zone.Key != "" {
-			if _, ok := e.keys[dns.Fqdn(zone.Key)]; !ok {
+			if _, ok := e.keys[dns.CanonicalName(zone.Key)]; !ok {
 				return fmt.Errorf("zone %s uses key %q, which no [[keys]] section defines", zone.Zone, zone.Key)
 			}
 		}
@@ -158,7 +184,7 @@ func (e *Exporter) validateZones() error {
 			}
 		}
 
-		name := dns.Fqdn(zone.Zone)
+		name := dns.CanonicalName(zone.Zone)
 		if seen[name] {
 			return fmt.Errorf("zone %s is configured more than once, remove the duplicate", zone.Zone)
 		}
@@ -194,6 +220,7 @@ func tsigAlgorithmNames() []string {
 // DNS port to entries that do not carry one.
 func parseResolvers(list string) ([]string, error) {
 	var resolvers []string
+	seen := make(map[string]bool)
 
 	for entry := range strings.SplitSeq(list, ",") {
 		entry = strings.TrimSpace(entry)
@@ -202,9 +229,21 @@ func parseResolvers(list string) ([]string, error) {
 		}
 
 		if _, _, err := net.SplitHostPort(entry); err != nil {
+			// A bare IPv6 address may already have brackets, but
+			// JoinHostPort adds them itself, including for scoped addresses.
+			if strings.HasPrefix(entry, "[") && strings.HasSuffix(entry, "]") {
+				host := entry[1 : len(entry)-1]
+				if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+					entry = host
+				}
+			}
 			entry = net.JoinHostPort(entry, defaultDNSPort)
 		}
 
+		if seen[entry] {
+			return nil, fmt.Errorf("resolver %q is configured more than once, remove the duplicate", entry)
+		}
+		seen[entry] = true
 		resolvers = append(resolvers, entry)
 	}
 

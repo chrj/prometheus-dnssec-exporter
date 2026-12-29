@@ -65,6 +65,12 @@ The exporter reads its configuration file once at start. If the file is missing,
 has a syntax error, or lists a record with an unknown type, the exporter stops
 with an error.
 
+The queries of a scrape take at most `-timeout`. Prometheus sends its own
+`scrape_timeout` with each scrape. If that is shorter, the exporter stops the
+queries 0.5 seconds before it, so one resolver that does not answer does not cost
+you the metrics of the others. The queries also stop when the client closes the
+connection.
+
 The exporter stops on `SIGINT` or `SIGTERM`. Scrapes that are in progress get up
 to 10 seconds to finish.
 
@@ -225,7 +231,9 @@ silently not checked.
 ### Records
 
 A `[[records]]` entry checks one record against the resolvers given with
-`-resolvers`. Use this to see what the public internet sees.
+`-resolvers`. Use this to see what the public internet sees. Write the record
+name relative to its zone, such as `www` or `api.v2`, without a trailing dot.
+Use `@` for the zone apex.
 
 ### Zones
 
@@ -277,6 +285,7 @@ A `[[keys]]` entry holds a TSIG key. Get the secret from `tsig-keygen(1)`.
 
 `algorithm` must be one of `hmac-sha1`, `hmac-sha224`, `hmac-sha256`,
 `hmac-sha384` or `hmac-sha512`. HMAC-MD5 is not supported, because it is broken.
+Key names and algorithms are case-insensitive. The secret must be valid base64.
 
 The exporter never writes a secret to its log. The configuration file holds the
 secret in clear text, so give it the same protection as a private key.
@@ -299,6 +308,27 @@ valid. See this [sample alert definition](dnssec.rules).
 The sample alerts use a `for` window of 15 minutes. A shorter window pages on a
 single failed scrape, because a temporary resolver failure makes the metric
 absent.
+
+Expiration alerts calculate the remaining days from the Unix timestamps in
+`dnssec_zone_record_earliest_rrsig_expiry` (per resolver or zone-transfer server)
+and `dnssec_chain_earliest_rrsig_expiry` (per authoritative server). Both alerts
+default to a threshold of 10 days. Some zones use much shorter signature
+lifetimes, so choose a threshold that allows sufficient time to react without
+alerting during normal signing cycles. To use a one-day threshold, for example,
+change `/ 86400 < 10` to `/ 86400 < 1` in both expiration expressions. Fractional
+days are also supported, such as `< 0.25` for six hours. Adjust the sample rules
+as appropriate for your zones before deploying them.
+
+`DNSSECRecordMissing` checks for the absence of all record, zone-transfer and
+chain-check status metrics across all exporter targets, not for missing
+individual records. `DNSSECExporterDown` alerts for each unreachable exporter
+target in the sample `dnssec` scrape job. Change the `job="dnssec"` selector in
+that rule if your scrape job has a different name.
+
+Check the rules and run their unit tests with Prometheus's `promtool`:
+
+    $ promtool check rules dnssec.rules
+    $ promtool test rules dnssec.rules.test.yml
 
 ## Development
 

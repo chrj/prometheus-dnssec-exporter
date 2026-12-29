@@ -33,6 +33,34 @@ func TestValidateKeysAndZones(t *testing.T) {
 			zones: []Zone{{Zone: "example.com", Key: "k"}},
 			keys:  []Key{{Name: "k", Algorithm: "hmac-sha256", Secret: "c2VjcmV0"}},
 		},
+
+		{
+			name:  "case insensitive key name",
+			zones: []Zone{{Zone: "example.com", Key: "MYKEY"}},
+			keys:  []Key{{Name: "MyKey.", Algorithm: "hmac-sha256", Secret: "c2VjcmV0"}},
+		},
+		{
+			name:  "case insensitive algorithm",
+			zones: []Zone{{Zone: "example.com", Key: "mykey"}},
+			keys:  []Key{{Name: "mykey", Algorithm: "HMAC-SHA256", Secret: "c2VjcmV0"}},
+		},
+		{
+			name:    "duplicate zone with different case",
+			zones:   []Zone{{Zone: "Example.com"}, {Zone: "example.COM."}},
+			wantErr: "configured more than once",
+		},
+		{
+			name:    "duplicate key with different case",
+			zones:   []Zone{{Zone: "example.com"}},
+			keys:    []Key{{Name: "Key.", Algorithm: "hmac-sha256", Secret: "c2VjcmV0"}, {Name: "key", Algorithm: "hmac-sha256", Secret: "c2VjcmV0"}},
+			wantErr: "configured more than once",
+		},
+		{
+			name:    "invalid base64 secret",
+			zones:   []Zone{{Zone: "example.com"}},
+			keys:    []Key{{Name: "key", Algorithm: "hmac-sha256", Secret: "not-a-valid-base64-secret!"}},
+			wantErr: "valid base64",
+		},
 		{
 			name:    "zone names a key that does not exist",
 			zones:   []Zone{{Zone: "example.com", Key: "missing."}},
@@ -84,6 +112,12 @@ func TestValidateKeysAndZones(t *testing.T) {
 			if tt.wantErr != "" {
 				if err == nil {
 					t.Fatalf("expected an error that contains %q, got nil", tt.wantErr)
+				}
+
+				for _, key := range tt.keys {
+					if key.Secret != "" && strings.Contains(err.Error(), key.Secret) {
+						t.Fatal("validation error exposes the TSIG secret")
+					}
 				}
 
 				if !strings.Contains(err.Error(), tt.wantErr) {
@@ -138,6 +172,13 @@ func TestParseResolvers(t *testing.T) {
 		{"with ports", "8.8.8.8:53,1.1.1.1:53", []string{"8.8.8.8:53", "1.1.1.1:53"}, false},
 		{"default port", "8.8.8.8,1.1.1.1", []string{"8.8.8.8:53", "1.1.1.1:53"}, false},
 		{"ipv6 default port", "2001:4860:4860::8888", []string{"[2001:4860:4860::8888]:53"}, false},
+		{"bracketed ipv6 default port", "[2001:4860:4860::8888]", []string{"[2001:4860:4860::8888]:53"}, false},
+		{"bracketed ipv6 zone default port", "[fe80::1%eth0]", []string{"[fe80::1%eth0]:53"}, false},
+		{"duplicate after default port", "8.8.8.8,8.8.8.8:53", nil, true},
+		{"duplicate IPv6 after default port", "2001:db8::1,[2001:db8::1]:53", nil, true},
+		{"duplicate bracketed IPv6", "[2001:db8::1],[2001:db8::1]:53", nil, true},
+		{"duplicate explicit resolver", "8.8.8.8:53,8.8.8.8:53", nil, true},
+		{"different ports", "8.8.8.8:53,8.8.8.8:5353", []string{"8.8.8.8:53", "8.8.8.8:5353"}, false},
 		{"ipv6 with port", "[2001:4860:4860::8888]:53", []string{"[2001:4860:4860::8888]:53"}, false},
 		{"hostname", "dns.example.org", []string{"dns.example.org:53"}, false},
 		{"whitespace and blanks", " 8.8.8.8 , ,1.1.1.1:5353", []string{"8.8.8.8:53", "1.1.1.1:5353"}, false},
@@ -371,4 +412,58 @@ func TestValidate(t *testing.T) {
 		})
 	}
 
+}
+
+func TestValidateTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -time.Second, time.Nanosecond, time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			e := NewDNSSECExporter(timeout, []string{"127.0.0.1:53"}, nullLogger())
+			e.Records = []Record{{Zone: "example.org", Record: "@", Type: "SOA"}}
+			err := e.Validate()
+			if timeout <= 0 {
+				if err == nil || !strings.Contains(err.Error(), "timeout") {
+					t.Fatalf("expected timeout error, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestValidateRelativeRecordNames(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		record string
+		valid  bool
+	}{
+		{"apex", "@", true},
+		{"single label", "www", true},
+		{"multiple labels", "api.v2", true},
+		{"service label", "_sip._tcp", true},
+		{"wildcard", "*", true},
+		{"absolute", "www.example.org.", false},
+		{"abbreviated absolute", "www.", false},
+		{"root", ".", false},
+		{"empty label", "www..api", false},
+		{"leading dot", ".www", false},
+		{"overlong label", strings.Repeat("a", 64), false},
+		{"maximum DNS wire name", strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 49), true},
+		{"dangling escape", "www\\", false},
+		{"escaped dot", "www\\.", true},
+		{"combined DNS name too long", strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 50), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := NewDNSSECExporter(time.Second, []string{"127.0.0.1:53"}, nullLogger())
+			e.Records = []Record{{Zone: "example.org", Record: tt.record, Type: "A"}}
+			err := e.Validate()
+			if tt.valid {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "relative to the zone") {
+				t.Fatalf("expected relative name error, got %v", err)
+			}
+		})
+	}
 }
