@@ -830,3 +830,18 @@ func TestValidateChains(t *testing.T) {
 	}
 
 }
+
+// An RRSIG from a different owner can have the same covered type but cannot
+// describe the expiration of the configured zone's RRset.
+func TestChainExpiryIgnoresOtherOwnerSignatures(t *testing.T) {
+	data, ksk, zsk := signedZone(t)
+	otherDNSKEY := dns.Copy(ksk.key).(*dns.DNSKEY)
+	otherDNSKEY.Hdr.Name = "other.example.com."
+	otherSOA := chainSOA("other.example.com.")
+	data.dnskeySigs = append(data.dnskeySigs, ksk.sign(t, []dns.RR{otherDNSKEY}, time.Unix(1900000000, 0)))
+	data.soaSigs = append(data.soaSigs, zsk.sign(t, []dns.RR{otherSOA}, time.Unix(1900000000, 0)))
+	e, _, _ := chainExporter(t, data)
+	if got := chainValue(t, e, "dnssec_chain_earliest_rrsig_expiry"); got != 2100000000 {
+		t.Fatalf("chain expiry = %v, want configured zone's expiration", got)
+	}
+}

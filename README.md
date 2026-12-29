@@ -107,8 +107,9 @@ The exporter calculates this metric from the first resolver in the list. If more
 than one RRSIG covers the record, this metric shows the days until the first
 expiration.
 
-If the resolver gives no answer, or the answer has no RRSIG, this metric is
-absent. The exporter does not report a value that it cannot measure.
+This metric is absent under the same conditions as
+`dnssec_zone_record_earliest_rrsig_expiry`. The exporter does not report a value
+that it cannot measure.
 
 ### Gauge: `dnssec_zone_record_earliest_rrsig_expiry`
 
@@ -121,16 +122,25 @@ Labels:
 * `record`
 * `type`
 
-If more than one RRSIG covers the record, this metric shows the earliest
-expiration.
+The answer must be NOERROR and include an RRSIG that covers the configured
+name, either on the requested record type or on its CNAME. If more than one
+signature covers the record, this metric shows the earliest expiration.
 
-The exporter reports this metric for every answer that has an RRSIG. It also
-reports it when the resolver does not set the AD bit. Authoritative servers do
-not validate, so you can point `-resolvers` at one and still monitor signature
-expiration.
+For a signed CNAME, the exporter follows the alias chain and reports the
+earliest expiration over the relevant CNAMEs and any terminal RRset of the
+requested type, including available signatures when later links are unsigned.
+If the final target is omitted, the signatures on the observed alias path
+still count, but `dnssec_zone_record_resolves` remains 0. A synthesized CNAME
+can be covered by the signature of a DNAME above the name, if that DNAME
+produces the same alias target. If the original alias is unsigned, signatures
+of its targets alone do not count. A CNAME query monitors the alias itself.
 
-If the resolver gives no answer, or the answer has no RRSIG, this metric is
-absent.
+The metric is also reported when the resolver does not set the AD bit.
+Authoritative servers do not validate and may answer with just a signed CNAME
+pointing into another zone, so you can point `-resolvers` at one and still
+monitor signature expiration. NXDOMAIN, contradictory or looping alias paths,
+and answers without a signature covering the configured name have no expiration
+metric.
 
 ### Gauge: `dnssec_zone_transfer_success`
 
@@ -196,7 +206,12 @@ Labels:
 * `record`
 * `type`
 
-This metric is 1 only when the record resolves **and** validates.
+This metric is 1 only when a NOERROR answer contains the requested record
+type at the configured name or its CNAME target, has the AD bit set, and
+does not have the CD bit set. An empty authenticated answer, an answer with
+only other types, or a CNAME chain without the requested type reports 0.
+For ANY queries, any data RRset at the configured name counts; an RRSIG
+alone does not.
 
 An authoritative server does not validate, so it never sets the AD bit. This
 metric stays 0 when you use an authoritative server as a resolver.

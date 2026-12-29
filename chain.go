@@ -164,7 +164,11 @@ func (e *Exporter) queryAuthoritative(ctx context.Context, server, name string, 
 		sigs    []*dns.RRSIG
 	)
 
+	owner := dns.CanonicalName(name)
 	for _, rr := range response.Answer {
+		if dns.CanonicalName(rr.Header().Name) != owner {
+			continue
+		}
 		if sig, ok := rr.(*dns.RRSIG); ok {
 			if sig.TypeCovered == qtype {
 				sigs = append(sigs, sig)
@@ -173,7 +177,7 @@ func (e *Exporter) queryAuthoritative(ctx context.Context, server, name string, 
 			continue
 		}
 
-		if rr.Header().Rrtype == qtype && strings.EqualFold(rr.Header().Name, name) {
+		if rr.Header().Rrtype == qtype {
 			records = append(records, rr)
 		}
 	}
