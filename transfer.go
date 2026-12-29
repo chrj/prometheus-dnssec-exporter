@@ -24,6 +24,12 @@ type signature struct {
 func (e *Exporter) transfer(ctx context.Context, zone Zone, server string) (signature, error) {
 	var earliest signature
 
+	release, err := e.acquireQuerySlot(ctx, server)
+	if err != nil {
+		return earliest, fmt.Errorf("start transfer: %w", err)
+	}
+	defer release()
+
 	msg := &dns.Msg{}
 	msg.SetAxfr(dns.Fqdn(zone.Zone))
 

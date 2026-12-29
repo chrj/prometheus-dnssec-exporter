@@ -273,6 +273,11 @@ func (e *Exporter) parentDS(ctx context.Context, ch chan<- prometheus.Metric, ch
 	for i, server := range chain.ParentServers {
 		wg.Go(func() {
 			records, _, err := e.queryAuthoritative(ctx, server, zone, dns.TypeDS)
+			results[i] = result{records: records, err: err}
+			if errors.Is(err, errNoSlot) {
+				e.logger.Warn("parent not checked, no free connection slot", "zone", chain.Zone, "server", server)
+				return
+			}
 
 			var success float64
 			if err == nil {
@@ -289,8 +294,6 @@ func (e *Exporter) parentDS(ctx context.Context, ch chan<- prometheus.Metric, ch
 				e.chain.querySuccess, prometheus.GaugeValue, success,
 				roleParent, server, chain.Zone,
 			)
-
-			results[i] = result{records: records, err: err}
 		})
 	}
 
@@ -336,6 +339,10 @@ func (e *Exporter) collectChainServer(ctx context.Context, ch chan<- prometheus.
 	wg.Wait()
 
 	err := errors.Join(keyErr, soaErr)
+	if errors.Is(err, errNoSlot) {
+		e.logger.Warn("zone server not checked, no free connection slot", "zone", chain.Zone, "server", server)
+		return
+	}
 
 	var success float64
 	if err == nil {
