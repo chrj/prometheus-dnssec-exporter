@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.0](https://github.com/chrj/prometheus-dnssec-exporter/compare/v0.1.0...v0.2.0) (2026-12-29)
+
+
+### Features
+
+* add build information, config check and zone count ([#45](https://github.com/chrj/prometheus-dnssec-exporter/issues/45)) (@Pablo-Loyola-Tantaruna) ([2cd74db](https://github.com/chrj/prometheus-dnssec-exporter/commit/2cd74db3df1c67a5b9b10e7fe902b7ccecde4417))
+
+
+### Bug Fixes
+
+* answer a scrape before Prometheus gives up on it ([#49](https://github.com/chrj/prometheus-dnssec-exporter/issues/49)) (@Henry-lge) ([d55ee5a](https://github.com/chrj/prometheus-dnssec-exporter/commit/d55ee5af90ff6a57fa0a16c5267ebe755f5c904e))
+* cover DNSSEC exporter, resolver and chain alert failures ([#48](https://github.com/chrj/prometheus-dnssec-exporter/issues/48)) (@Pablo-Loyola-Tantaruna) ([029f5be](https://github.com/chrj/prometheus-dnssec-exporter/commit/029f5be91695ea3ae7568fe16fe2e230cb570926))
+* honor context deadlines during AXFR transfers ([#43](https://github.com/chrj/prometheus-dnssec-exporter/issues/43)) (@Pablo-Loyola-Tantaruna) ([ab94073](https://github.com/chrj/prometheus-dnssec-exporter/commit/ab9407316f48995b91fb9284d09a343d5f09077e))
+* limit concurrent DNS queries per server ([#51](https://github.com/chrj/prometheus-dnssec-exporter/issues/51)) (@Pablo-Loyola-Tantaruna) ([ce7654a](https://github.com/chrj/prometheus-dnssec-exporter/commit/ce7654a2ec44f39e31603d81807c07bd6cd18e69))
+* require requested record type for DNSSEC resolve success ([#47](https://github.com/chrj/prometheus-dnssec-exporter/issues/47)) (@Pablo-Loyola-Tantaruna) ([197ad05](https://github.com/chrj/prometheus-dnssec-exporter/commit/197ad0543f05c573c05f8cc96c1b1be3ad84c1b9))
+* validate DNSSEC configuration at startup ([#46](https://github.com/chrj/prometheus-dnssec-exporter/issues/46)) (@Pablo-Loyola-Tantaruna) ([0cbbd37](https://github.com/chrj/prometheus-dnssec-exporter/commit/0cbbd3750da30005cbc19d82b2f941ac7cfbcf15))
+
 ## 0.1.0 (2026-12-28)
 
 
