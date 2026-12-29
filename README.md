@@ -288,6 +288,27 @@ The sample alerts use a `for` window of 15 minutes. A shorter window pages on a
 single failed scrape, because a temporary resolver failure makes the metric
 absent.
 
+Expiration alerts calculate the remaining days from the Unix timestamps in
+`dnssec_zone_record_earliest_rrsig_expiry` (per resolver or zone-transfer server)
+and `dnssec_chain_earliest_rrsig_expiry` (per authoritative server). Both alerts
+default to a threshold of 10 days. Some zones use much shorter signature
+lifetimes, so choose a threshold that allows sufficient time to react without
+alerting during normal signing cycles. To use a one-day threshold, for example,
+change `/ 86400 < 10` to `/ 86400 < 1` in both expiration expressions. Fractional
+days are also supported, such as `< 0.25` for six hours. Adjust the sample rules
+as appropriate for your zones before deploying them.
+
+`DNSSECRecordMissing` checks for the absence of all record, zone-transfer and
+chain-check status metrics across all exporter targets, not for missing
+individual records. `DNSSECExporterDown` alerts for each unreachable exporter
+target in the sample `dnssec` scrape job. Change the `job="dnssec"` selector in
+that rule if your scrape job has a different name.
+
+Check the rules and run their unit tests with Prometheus's `promtool`:
+
+    $ promtool check rules dnssec.rules
+    $ promtool test rules dnssec.rules.test.yml
+
 ## Development
 
     $ make build

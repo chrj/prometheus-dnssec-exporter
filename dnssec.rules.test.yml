@@ -1,0 +1,366 @@
+rule_files:
+  - dnssec.rules
+
+evaluation_interval: 1m
+
+tests:
+  - name: records-only configuration
+    interval: 1m
+    input_series:
+      - series: 'dnssec_zone_record_resolves{job="dnssec",instance="exporter:9204",zone="example.org",record="@",type="SOA",resolver="192.0.2.1:53"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DNSSECRecordMissing
+        exp_alerts: []
+
+  - name: zones-only configuration
+    interval: 1m
+    input_series:
+      - series: 'dnssec_zone_transfer_success{job="dnssec",instance="exporter:9204",zone="example.org",server="192.0.2.1:53"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DNSSECRecordMissing
+        exp_alerts: []
+
+  - name: chains-only configuration
+    interval: 1m
+    input_series:
+      - series: 'dnssec_chain_query_success{job="dnssec",instance="exporter:9204",zone="example.org",server="192.0.2.1:53",role="zone"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DNSSECRecordMissing
+        exp_alerts: []
+
+  - name: all check metrics absent
+    interval: 1m
+    input_series:
+      - series: 'up{job="dnssec",instance="exporter:9204"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: DNSSECRecordMissing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECRecordMissing
+        exp_alerts:
+          - exp_labels:
+              urgency: warning
+            exp_annotations:
+              description: The DNSSEC exporter reported no check metrics across all targets for 15 minutes. Check the exporters and their configuration files.
+              title: The DNSSEC exporter is not reporting any checks
+
+  - name: check series disappear and recover
+    interval: 1m
+    input_series:
+      - series: 'dnssec_zone_transfer_success{job="dnssec",instance="exporter:9204",zone="example.org",server="192.0.2.1:53"}'
+        values: '1 stale _x15 1x5'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DNSSECRecordMissing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: DNSSECRecordMissing
+        exp_alerts:
+          - exp_labels:
+              urgency: warning
+            exp_annotations:
+              description: The DNSSEC exporter reported no check metrics across all targets for 15 minutes. Check the exporters and their configuration files.
+              title: The DNSSEC exporter is not reporting any checks
+      - eval_time: 18m
+        alertname: DNSSECRecordMissing
+        exp_alerts: []
+
+  - name: record and AXFR expiry on all resolvers
+    interval: 1m
+    input_series:
+      # The compatibility metric comes from the first resolver, where the
+      # record is healthy. A second resolver sees an earlier expiration.
+      - series: 'dnssec_zone_record_days_left{job="dnssec",instance="exporter:9204",zone="example.org",record="@",type="SOA"}'
+        values: '20x20'
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.org",record="@",type="SOA",resolver="192.0.2.1:53"}'
+        values: '1728900x20'
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.org",record="@",type="SOA",resolver="192.0.2.2:53"}'
+        values: '173700x20'
+      # No compatibility metric for this record: the first resolver does not
+      # answer, but a second resolver returns a short-lived signature.
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.net",record="www",type="A",resolver="192.0.2.2:53"}'
+        values: '173700x20'
+      # A stale compatibility value must not trigger a false expiration when
+      # the per-resolver timestamp is healthy.
+      - series: 'dnssec_zone_record_days_left{job="dnssec",instance="exporter:9204",zone="healthy.example.org",record="@",type="SOA"}'
+        values: '1x20'
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="healthy.example.org",record="@",type="SOA",resolver="192.0.2.1:53"}'
+        values: '1728900x20'
+      # AXFR expiry uses the same metric, with its source in resolver.
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.com",record="a.example.com.",type="A",resolver="192.0.2.3:53"}'
+        values: '173700x20'
+      # At 15m exactly ten days remain: the strict threshold must not fire.
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.info",record="@",type="SOA",resolver="192.0.2.4:53"}'
+        values: '864900x20'
+      # Already-expired records must also alert, including negative days.
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.dev",record="@",type="SOA",resolver="192.0.2.4:53"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: DNSSECSignatureExpiration
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECSignatureExpiration
+        exp_alerts:
+          - exp_labels:
+              job: dnssec
+              instance: exporter:9204
+              zone: example.org
+              record: '@'
+              type: SOA
+              resolver: '192.0.2.2:53'
+              urgency: immediate
+            exp_annotations:
+              description: The DNSSEC signature for @ (type SOA) in example.org on 192.0.2.2:53 has 2.00 day(s) remaining.
+              title: The DNSSEC signature for @ in example.org is expiring or expired
+          - exp_labels:
+              job: dnssec
+              instance: exporter:9204
+              zone: example.net
+              record: www
+              type: A
+              resolver: '192.0.2.2:53'
+              urgency: immediate
+            exp_annotations:
+              description: The DNSSEC signature for www (type A) in example.net on 192.0.2.2:53 has 2.00 day(s) remaining.
+              title: The DNSSEC signature for www in example.net is expiring or expired
+          - exp_labels:
+              job: dnssec
+              instance: exporter:9204
+              zone: example.com
+              record: a.example.com.
+              type: A
+              resolver: '192.0.2.3:53'
+              urgency: immediate
+            exp_annotations:
+              description: The DNSSEC signature for a.example.com. (type A) in example.com on 192.0.2.3:53 has 2.00 day(s) remaining.
+              title: The DNSSEC signature for a.example.com. in example.com is expiring or expired
+          - exp_labels:
+              job: dnssec
+              instance: exporter:9204
+              zone: example.dev
+              record: '@'
+              type: SOA
+              resolver: '192.0.2.4:53'
+              urgency: immediate
+            exp_annotations:
+              description: The DNSSEC signature for @ (type SOA) in example.dev on 192.0.2.4:53 has -0.01 day(s) remaining.
+              title: The DNSSEC signature for @ in example.dev is expiring or expired
+
+  - name: time crossing the ten-day threshold starts the hold window
+    interval: 1m
+    input_series:
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{zone="example.org",record="@",type="SOA",resolver="192.0.2.1:53"}'
+        values: '864900x35'
+      - series: 'dnssec_chain_earliest_rrsig_expiry{zone="example.org",server="192.0.2.1:53"}'
+        values: '864900x35'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DNSSECSignatureExpiration
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECChainSignatureExpiration
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DNSSECSignatureExpiration
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DNSSECChainSignatureExpiration
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: DNSSECSignatureExpiration
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              record: '@'
+              type: SOA
+              resolver: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: The DNSSEC signature for @ (type SOA) in example.org on 192.0.2.1:53 has 9.99 day(s) remaining.
+              title: The DNSSEC signature for @ in example.org is expiring or expired
+      - eval_time: 31m
+        alertname: DNSSECChainSignatureExpiration
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              server: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: The earliest DNSKEY or SOA signature for example.org on 192.0.2.1:53 has 9.99 day(s) remaining.
+              title: A DNSSEC chain signature for example.org is expiring or expired on 192.0.2.1:53
+
+  - name: renewed record signature clears expiration alert
+    interval: 1m
+    input_series:
+      - series: 'dnssec_zone_record_earliest_rrsig_expiry{zone="example.org",record="@",type="SOA",resolver="192.0.2.1:53"}'
+        values: '173700x15 1728900x4'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DNSSECSignatureExpiration
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              record: '@'
+              type: SOA
+              resolver: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: The DNSSEC signature for @ (type SOA) in example.org on 192.0.2.1:53 has 2.00 day(s) remaining.
+              title: The DNSSEC signature for @ in example.org is expiring or expired
+      - eval_time: 16m
+        alertname: DNSSECSignatureExpiration
+        exp_alerts: []
+
+  - name: chain signature expiration and renewal
+    interval: 1m
+    input_series:
+      - series: 'dnssec_chain_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.org",server="192.0.2.1:53"}'
+        values: '173700x15 1728900x4'
+      - series: 'dnssec_chain_earliest_rrsig_expiry{job="dnssec",instance="exporter:9204",zone="example.org",server="192.0.2.2:53"}'
+        values: '864900x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: DNSSECChainSignatureExpiration
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECChainSignatureExpiration
+        exp_alerts:
+          - exp_labels:
+              job: dnssec
+              instance: exporter:9204
+              zone: example.org
+              server: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: The earliest DNSKEY or SOA signature for example.org on 192.0.2.1:53 has 2.00 day(s) remaining.
+              title: A DNSSEC chain signature for example.org is expiring or expired on 192.0.2.1:53
+      - eval_time: 16m
+        alertname: DNSSECChainSignatureExpiration
+        exp_alerts: []
+
+  - name: exporter outage only for the dnssec scrape job
+    interval: 1m
+    input_series:
+      - series: 'up{job="dnssec",instance="exporter-a:9204"}'
+        values: '0x15 1x4'
+      - series: 'up{job="dnssec",instance="exporter-b:9204"}'
+        values: '1x20'
+      - series: 'up{job="other",instance="other:9100"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: DNSSECExporterDown
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECExporterDown
+        exp_alerts:
+          - exp_labels:
+              job: dnssec
+              instance: exporter-a:9204
+              urgency: immediate
+            exp_annotations:
+              description: Prometheus could not scrape the DNSSEC exporter exporter-a:9204 (job dnssec) for 15 minutes.
+              title: The DNSSEC exporter exporter-a:9204 is down
+      - eval_time: 16m
+        alertname: DNSSECExporterDown
+        exp_alerts: []
+
+  - name: existing failure alerts and hold windows
+    interval: 1m
+    input_series:
+      - series: 'dnssec_zone_record_resolves{zone="example.org",record="@",type="SOA",resolver="192.0.2.1:53"}'
+        values: '0x15 1x4'
+      - series: 'dnssec_zone_transfer_success{zone="example.org",server="192.0.2.1:53"}'
+        values: '0x15 1x4'
+      - series: 'dnssec_chain_ds_match{zone="example.org",server="192.0.2.1:53"}'
+        values: '0x15 1x4'
+      - series: 'dnssec_chain_soa_signature_valid{zone="example.org",server="192.0.2.1:53"}'
+        values: '0x15 1x4'
+      - series: 'dnssec_chain_query_success{zone="example.org",server="192.0.2.1:53",role="parent"}'
+        values: '0x15 1x4'
+    alert_rule_test:
+      # A zero-valued check metric still exists and must not be mistaken for
+      # absence, even when every check is failing.
+      - eval_time: 15m
+        alertname: DNSSECRecordMissing
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: DNSSECSignatureInvalid
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECSignatureInvalid
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              record: '@'
+              type: SOA
+              resolver: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: The DNSSEC record @ (type SOA) in example.org did not resolve or validate on resolver 192.0.2.1:53.
+              title: The DNSSEC record @ in example.org failed its check on resolver 192.0.2.1:53
+      - eval_time: 16m
+        alertname: DNSSECSignatureInvalid
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECZoneTransferFailed
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              server: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: The exporter could not transfer the zone example.org from 192.0.2.1:53. The signatures in this zone are not checked while the transfer fails.
+              title: The zone transfer for example.org is failing
+      - eval_time: 16m
+        alertname: DNSSECZoneTransferFailed
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECChainBroken
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              server: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: No DS record at the parent of example.org matches a DNSKEY on 192.0.2.1:53 that validly signs the DNSKEY RRset.
+              title: The DNSSEC chain of trust for example.org is broken on 192.0.2.1:53
+      - eval_time: 16m
+        alertname: DNSSECChainBroken
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECChainSOASignatureInvalid
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              server: '192.0.2.1:53'
+              urgency: immediate
+            exp_annotations:
+              description: The SOA of example.org on 192.0.2.1:53 has no valid signature from one of the zone's keys.
+              title: The SOA signature of example.org on 192.0.2.1:53 is invalid
+      - eval_time: 16m
+        alertname: DNSSECChainSOASignatureInvalid
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DNSSECChainQueryFailed
+        exp_alerts:
+          - exp_labels:
+              zone: example.org
+              server: '192.0.2.1:53'
+              role: parent
+              urgency: warning
+            exp_annotations:
+              description: The exporter got no authoritative answer from 192.0.2.1:53 (parent) for example.org. The chain is not checked on this server while the query fails.
+              title: The chain check for example.org cannot reach 192.0.2.1:53
+      - eval_time: 16m
+        alertname: DNSSECChainQueryFailed
+        exp_alerts: []
