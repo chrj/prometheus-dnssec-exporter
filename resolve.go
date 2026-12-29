@@ -14,7 +14,7 @@ func (e *Exporter) resolve(ctx context.Context, rec Record, resolver string) (re
 	msg.SetQuestion(name, dns.StringToType[rec.Type])
 	msg.SetEdns0(4096, true)
 
-	response, _, err := e.dnsClient.ExchangeContext(ctx, msg, resolver)
+	response, err := e.exchange(ctx, msg, resolver)
 	if err != nil {
 		e.logger.Error("resolving record failed",
 			"name", name,
