@@ -210,7 +210,9 @@ silently not checked.
 ### Records
 
 A `[[records]]` entry checks one record against the resolvers given with
-`-resolvers`. Use this to see what the public internet sees.
+`-resolvers`. Use this to see what the public internet sees. Write the record
+name relative to its zone, such as `www` or `api.v2`, without a trailing dot.
+Use `@` for the zone apex.
 
 ### Zones
 
@@ -262,6 +264,7 @@ A `[[keys]]` entry holds a TSIG key. Get the secret from `tsig-keygen(1)`.
 
 `algorithm` must be one of `hmac-sha1`, `hmac-sha224`, `hmac-sha256`,
 `hmac-sha384` or `hmac-sha512`. HMAC-MD5 is not supported, because it is broken.
+Key names and algorithms are case-insensitive. The secret must be valid base64.
 
 The exporter never writes a secret to its log. The configuration file holds the
 secret in clear text, so give it the same protection as a private key.

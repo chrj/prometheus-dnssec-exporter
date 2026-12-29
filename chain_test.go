@@ -796,6 +796,14 @@ func TestValidateChains(t *testing.T) {
 			},
 			wantErr: "configured more than once",
 		},
+		{
+			name: "duplicate chain with different case",
+			chains: []Chain{
+				{Zone: "Example.com", ParentServers: []string{"192.0.2.1:53"}, Servers: []string{"192.0.2.2:53"}},
+				{Zone: "example.COM.", ParentServers: []string{"192.0.2.1:53"}, Servers: []string{"192.0.2.2:53"}},
+			},
+			wantErr: "configured more than once",
+		},
 	}
 
 	for _, tt := range tests {
