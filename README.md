@@ -47,6 +47,8 @@ GitHub CLI:
 ## Usage
 
     Usage of prometheus-dnssec-exporter:
+      -check
+        	Check the configuration file, then stop
       -config string
         	Configuration file (default "/etc/dnssec-checks")
       -listen-address string
@@ -63,7 +65,14 @@ equal.
 
 The exporter reads its configuration file once at start. If the file is missing,
 has a syntax error, or lists a record with an unknown type, the exporter stops
-with an error.
+with an error. To validate a file before a restart, run:
+
+    $ prometheus-dnssec-exporter -check -config /etc/dnssec-checks
+
+Use the same `-resolvers` options as the running exporter. The check uses the
+same configuration validation as startup, exits with status 0 on success or a
+nonzero status on error, and does not listen for scrapes or make DNS queries.
+The startup log reports the number of configured records, zones and chains.
 
 The queries of a scrape take at most `-timeout`. Prometheus sends its own
 `scrape_timeout` with each scrape. If that is shorter, the exporter stops the
@@ -75,6 +84,14 @@ The exporter stops on `SIGINT` or `SIGTERM`. Scrapes that are in progress get up
 to 10 seconds to finish.
 
 ## Metrics
+
+### Gauge: `dnssec_exporter_build_info`
+
+Information about the running exporter binary. The value is always 1, with a
+`version` label matching the output of `-version` (`dev` when no version information is
+available).
+
+    dnssec_exporter_build_info{version="v0.1.0"} 1
 
 ### Gauge: `dnssec_zone_record_days_left`
 

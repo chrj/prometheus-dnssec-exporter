@@ -30,6 +30,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	resolvers := flag.String("resolvers", "8.8.8.8:53,1.1.1.1:53", "Resolvers to use (comma separated)")
 	timeout := flag.Duration("timeout", 10*time.Second, "Timeout for network operations")
 	showVersion := flag.Bool("version", false, "Print the version, then stop")
+	check := flag.Bool("check", false, "Check the configuration file, then stop")
 
 	flag.Parse()
 
@@ -48,8 +49,22 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 
+	if *check {
+		logger.Info("configuration is valid", "path", *conf, "records", len(exporter.Records), "zones", len(exporter.Zones), "chains", len(exporter.Chains))
+		return nil
+	}
+
+	version := buildVersion()
+	buildInfo := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name:        "dnssec_exporter_build_info",
+		Help:        "Build information for the DNSSEC exporter",
+		ConstLabels: prometheus.Labels{"version": version},
+	})
+	buildInfo.Set(1)
+
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(
+		buildInfo,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -67,7 +82,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	serveErr := make(chan error, 1)
 
 	go func() {
-		logger.Info("listening", "version", buildVersion(), "address", *addr, "records", len(exporter.Records), "chains", len(exporter.Chains), "resolvers", r)
+		logger.Info("listening", "version", version, "address", *addr, "records", len(exporter.Records), "zones", len(exporter.Zones), "chains", len(exporter.Chains), "resolvers", r)
 		serveErr <- srv.ListenAndServe()
 	}()
 
