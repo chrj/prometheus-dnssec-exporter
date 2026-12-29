@@ -99,22 +99,25 @@ Labels:
 * `record`
 * `type`
 
-The answer must be NOERROR, contain the requested record type, and include
-an RRSIG that covers the configured name. If more than one signature covers
-the record, this metric shows the earliest expiration.
+The answer must be NOERROR and include an RRSIG that covers the configured
+name, either on the requested record type or on its CNAME. If more than one
+signature covers the record, this metric shows the earliest expiration.
 
-For a signed CNAME, the exporter follows the alias chain to the requested type
-and reports the earliest RRSIG over the relevant CNAMEs and terminal RRset,
-including available signatures when later links are unsigned. A synthesized
-CNAME can be covered by the signature of a DNAME above the name, if that DNAME
+For a signed CNAME, the exporter follows the alias chain and reports the
+earliest expiration over the relevant CNAMEs and any terminal RRset of the
+requested type, including available signatures when later links are unsigned.
+If the final target is omitted, the signatures on the observed alias path
+still count, but `dnssec_zone_record_resolves` remains 0. A synthesized CNAME
+can be covered by the signature of a DNAME above the name, if that DNAME
 produces the same alias target. If the original alias is unsigned, signatures
 of its targets alone do not count. A CNAME query monitors the alias itself.
 
 The metric is also reported when the resolver does not set the AD bit.
-Authoritative servers do not validate, so you can point `-resolvers` at one
-and still monitor signature expiration. NXDOMAIN, answers missing the
-requested type, and answers without a signature covering the configured name
-have no expiration metric.
+Authoritative servers do not validate and may answer with just a signed CNAME
+pointing into another zone, so you can point `-resolvers` at one and still
+monitor signature expiration. NXDOMAIN, contradictory or looping alias paths,
+and answers without a signature covering the configured name have no expiration
+metric.
 
 ### Gauge: `dnssec_zone_transfer_success`
 

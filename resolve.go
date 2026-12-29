@@ -113,8 +113,15 @@ func answerRecords(answer []dns.RR, name string, qtype uint16) (bool, time.Time)
 		// A CNAME query asks for the alias itself, so it stops at its
 		// own owner as above. Other queries can follow the alias target.
 		alias := answerKey{name, dns.TypeCNAME}
-		target, ok := cnameTarget(idx.records[alias])
+		aliases := idx.records[alias]
+		target, ok := cnameTarget(aliases)
 		if !ok {
+			// An authoritative server can omit a target in another zone.
+			// The signatures of the observed alias path are still useful,
+			// unlike a contradictory RRset with multiple targets.
+			if len(aliases) == 0 && signedOriginal {
+				return false, earliest
+			}
 			break
 		}
 
@@ -126,8 +133,8 @@ func answerRecords(answer []dns.RR, name string, qtype uint16) (bool, time.Time)
 		name = target
 	}
 
-	// Missing terminal data, contradictory aliases or an alias loop cannot
-	// answer the requested type, even if the response claims to be secure.
+	// Contradictory aliases or an alias loop cannot identify the answer's
+	// relevant signature path, even if the response claims to be secure.
 	return false, time.Time{}
 }
 

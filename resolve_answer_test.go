@@ -13,7 +13,7 @@ import (
 // The response's AD bit and synthetic signatures are supplied by this fixture,
 // not cryptographically verified by the exporter. The chain check's own tests
 // separately exercise signature verification with real keys.
-func runAnswerServer(t *testing.T, answer []dns.RR, rcode int, ad, cd bool) string {
+func runAnswerServer(t *testing.T, answer []dns.RR, rcode int, ad, cd, aa bool) string {
 	t.Helper()
 	h := dns.HandlerFunc(func(rw dns.ResponseWriter, msg *dns.Msg) {
 		reply := new(dns.Msg)
@@ -22,6 +22,7 @@ func runAnswerServer(t *testing.T, answer []dns.RR, rcode int, ad, cd bool) stri
 		reply.Rcode = rcode
 		reply.AuthenticatedData = ad
 		reply.CheckingDisabled = cd
+		reply.Authoritative = aa
 		if err := rw.WriteMsg(reply); err != nil {
 			t.Errorf("couldn't write DNS answer: %v", err)
 		}
@@ -63,7 +64,7 @@ func TestRecordAnswerMetrics(t *testing.T) {
 		title, qtype string
 		answer       []string
 		rcode        int
-		noAD, cd     bool
+		noAD, cd, aa bool
 		resolves     bool
 		expiry       int
 	}{
@@ -85,7 +86,12 @@ func TestRecordAnswerMetrics(t *testing.T) {
 		{title: "signed multi alias earliest intermediate", qtype: "A", answer: []string{a(target), sig(target, "A", signedLate), cname(alias, target), sig(alias, "CNAME", signedEarly), cname(name, "ALIAS.EXAMPLE.NET."), sig(name, "CNAME", signedLate), sig("unrelated.example.net.", "CNAME", unrelated)}, resolves: true, expiry: signedEarly},
 		{title: "signed original alias unsigned terminal", qtype: "A", answer: []string{cname(name, target), sig(name, "CNAME", signedEarly), a(target)}, noAD: true, expiry: signedEarly},
 		{title: "signed original unsigned intermediate", qtype: "A", answer: []string{cname(name, alias), sig(name, "CNAME", signedLate), cname(alias, target), a(target), sig(target, "A", signedEarly)}, noAD: true, expiry: signedEarly},
-		{title: "partially answered alias without requested type", qtype: "A", answer: []string{cname(name, target), sig(name, "CNAME", signedEarly), aaaa(target), sig(target, "AAAA", signedEarly)}},
+		{title: "authoritative cross zone signed alias omits target", qtype: "A", answer: []string{cname(name, target), sig(name, "CNAME", signedEarly)}, noAD: true, aa: true, expiry: signedEarly},
+		{title: "signed incomplete alias path keeps earliest relevant signature", qtype: "A", answer: []string{cname(name, alias), sig(name, "CNAME", signedLate), cname(alias, target), sig(alias, "CNAME", signedEarly), sig(target, "A", unrelated)}, noAD: true, aa: true, expiry: signedEarly},
+		{title: "unsigned incomplete original alias cannot use later signature", qtype: "A", answer: []string{cname(name, alias), cname(alias, target), sig(alias, "CNAME", signedEarly)}, noAD: true, aa: true},
+		{title: "partially answered alias without requested type", qtype: "A", answer: []string{cname(name, target), sig(name, "CNAME", signedEarly), aaaa(target), sig(target, "AAAA", unrelated)}, expiry: signedEarly},
+		{title: "incomplete synthesized CNAME covered by signed DNAME", qtype: "A", answer: []string{dname("example.org.", "example.net."), sig("example.org.", "DNAME", signedEarly), cname(name, "www.example.net.")}, noAD: true, aa: true, expiry: signedEarly},
+		{title: "signed original followed by conflicting alias targets", qtype: "A", answer: []string{cname(name, alias), sig(name, "CNAME", signedEarly), cname(alias, target), cname(alias, "other.example.net."), sig(alias, "CNAME", signedLate)}},
 		{title: "alias loop", qtype: "A", answer: []string{cname(name, alias), sig(name, "CNAME", signedEarly), cname(alias, name), sig(alias, "CNAME", signedEarly), a(target), sig(target, "A", signedEarly)}},
 		{title: "conflicting alias targets", qtype: "A", answer: []string{cname(name, alias), cname(name, target), sig(name, "CNAME", signedEarly), a(target), sig(target, "A", signedEarly)}},
 		{title: "CNAME query stops at original", qtype: "CNAME", answer: []string{cname(name, target), sig(name, "CNAME", signedLate), a(target), sig(target, "A", signedEarly)}, resolves: true, expiry: signedLate},
@@ -116,12 +122,14 @@ func TestRecordAnswerMetrics(t *testing.T) {
 				}
 				rr = append(rr, record)
 			}
-			addr := runAnswerServer(t, rr, tt.rcode, !tt.noAD, tt.cd)
+			addr := runAnswerServer(t, rr, tt.rcode, !tt.noAD, tt.cd, tt.aa)
 			e := NewDNSSECExporter(time.Second, []string{addr}, nullLogger())
 			e.Records = []Record{{Zone: "example.org", Record: "www", Type: tt.qtype}}
 			registry := prometheus.NewPedanticRegistry()
 			registry.MustRegister(e)
+			before := time.Now()
 			families, err := registry.Gather()
+			after := time.Now()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -144,8 +152,17 @@ func TestRecordAnswerMetrics(t *testing.T) {
 			if found != (tt.expiry != 0) || (found && got != float64(tt.expiry)) {
 				t.Errorf("expiry metric = %v (present %t), want %d", got, found, tt.expiry)
 			}
-			if _, found := metrics["dnssec_zone_record_days_left"]; found != (tt.expiry != 0) {
+			got, found = metrics["dnssec_zone_record_days_left"]
+			if found != (tt.expiry != 0) {
 				t.Errorf("days_left metric present %t, want %t", found, tt.expiry != 0)
+			}
+			if found && tt.expiry != 0 {
+				expiration := time.Unix(int64(tt.expiry), 0)
+				minDays := expiration.Sub(after).Hours() / 24
+				maxDays := expiration.Sub(before).Hours() / 24
+				if got < minDays || got > maxDays {
+					t.Errorf("days_left metric = %v, want between %v and %v", got, minDays, maxDays)
+				}
 			}
 		})
 	}
