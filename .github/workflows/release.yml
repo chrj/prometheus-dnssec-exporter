@@ -148,12 +148,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --json body --jq .body > notes.md
-          if grep -q '^### Container image' notes.md; then
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          if grep -q '^### Container image' "$RUNNER_TEMP/notes.md"; then
             echo "The release notes already have the container image section"
             exit 0
           fi
-          cat >> notes.md <<EOF
+          cat >> "$RUNNER_TEMP/notes.md" <<EOF
 
           ### Container image
 
@@ -163,4 +163,4 @@ jobs:
 
           [View the package](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pkgs/container/${GITHUB_REPOSITORY#*/})
           EOF
-          gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
