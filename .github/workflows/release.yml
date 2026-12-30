@@ -131,3 +131,36 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           sbom-path: sbom.spdx.json
           push-to-registry: false
+
+  # This is a separate job, so that the job that builds the image cannot write
+  # to the repository.
+  notes:
+    name: Add image to release notes
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # A second run for the same tag does not add the section again.
+      - name: Add the container image section
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > notes.md
+          if grep -q '^### Container image' notes.md; then
+            echo "The release notes already have the container image section"
+            exit 0
+          fi
+          cat >> notes.md <<EOF
+
+          ### Container image
+
+          \`\`\`sh
+          docker pull ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_REF_NAME#v}
+          \`\`\`
+
+          [View the package](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pkgs/container/${GITHUB_REPOSITORY#*/})
+          EOF
+          gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
