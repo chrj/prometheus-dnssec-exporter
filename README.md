@@ -92,7 +92,8 @@ on that check. A query or transfer that obtained a slot and failed still reports
 0 in its success metric.
 
 The exporter stops on `SIGINT` or `SIGTERM`. Scrapes that are in progress get up
-to 10 seconds to finish.
+to 10 seconds to finish. The exporter respects systemd sockets (`LISTEN_FDS`) and
+uses them instead of the cli argument.
 
 ## Metrics
 

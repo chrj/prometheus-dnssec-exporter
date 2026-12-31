@@ -8,11 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/coreos/go-systemd/v22/activation"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -23,6 +26,40 @@ const shutdownTimeout = 10 * time.Second
 
 // readHeaderTimeout bounds how long a client can take to send its headers.
 const readHeaderTimeout = 10 * time.Second
+
+func listeners(ctx context.Context, addr string) ([]net.Listener, error) {
+	listeners, err := activation.Listeners()
+	if err != nil {
+		return nil, fmt.Errorf("systemd socket activation: %w", err)
+	}
+
+	var checkedListeners []net.Listener
+
+	if len(listeners) > 0 {
+		for _, l := range listeners {
+			if l == nil {
+				continue
+			}
+
+			checkedListeners = append(checkedListeners, l)
+		}
+	} else {
+		var lc net.ListenConfig
+		l, err := lc.Listen(ctx, "tcp", addr)
+
+		if err != nil {
+			return nil, fmt.Errorf("failed to create tcp listener: %w", err)
+		}
+
+		checkedListeners = []net.Listener{l}
+	}
+
+	if len(checkedListeners) < 1 {
+		return nil, errors.New("no listener to use was detected")
+	}
+
+	return checkedListeners, nil
+}
 
 func run(ctx context.Context, logger *slog.Logger) error {
 	addr := flag.String("listen-address", ":9204", "Prometheus metrics port")
@@ -78,18 +115,25 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 
-	// Buffered so the goroutine can always report and exit, even after shutdown.
-	serveErr := make(chan error, 1)
+	listeners, err := listeners(ctx, *addr)
+	if err != nil {
+		return fmt.Errorf("failed to receive listeners: %w", err)
+	}
 
-	go func() {
-		logger.Info("listening", "version", version, "address", *addr, "records", len(exporter.Records), "zones", len(exporter.Zones), "chains", len(exporter.Chains), "resolvers", r)
-		serveErr <- srv.ListenAndServe()
-	}()
+	// Buffered so the goroutine can always report and exit, even after shutdown with one slot per Serve goroutine.
+	serveErr := make(chan error, len(listeners))
+
+	for _, l := range listeners {
+		logger.Info("listening", "version", version, "address", l.Addr().String(), "records", len(exporter.Records), "zones", len(exporter.Zones), "chains", len(exporter.Chains), "resolvers", r)
+		go func() {
+			serveErr <- srv.Serve(l)
+		}()
+	}
 
 	select {
 	case err := <-serveErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve on %s: %w", *addr, err)
+			return fmt.Errorf("serve: %w", err)
 		}
 		return nil
 
